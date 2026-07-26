@@ -12,10 +12,15 @@ import math
 import asyncio
 
 from amaranth import *
-from amaranth.lib import io, cdc
+from amaranth.lib import io, cdc, wiring, stream
+from amaranth.lib.wiring import In, Out
 
 from glasgow.support import logging
-from glasgow.applet import *
+from glasgow.abstract import AbstractAssembly, GlasgowPin
+from glasgow.applet import GlasgowAppletV2
+
+
+__all__ = ["DisplayHD44780Interface"]
 
 
 # FPGA commands
@@ -59,29 +64,32 @@ CMD_CGRAM_ADDRESS  = 0b01000000
 CMD_DDRAM_ADDRESS  = 0b10000000
 
 
-class HD44780Subtarget(Elaboratable):
-    def __init__(self, ports, out_fifo, in_fifo, sys_clk_freq):
-        self.ports = ports
-        self.out_fifo = out_fifo
-        self.in_fifo = in_fifo
-        self.sys_clk_freq = sys_clk_freq
+class HD44780Component(wiring.Component):
+    i_stream: In(stream.Signature(8))
+    o_stream: Out(stream.Signature(8))
+
+    def __init__(self, ports, *, sys_clk_freq):
+        self._ports = ports
+        self._sys_clk_freq = sys_clk_freq
+
+        super().__init__()
 
     def elaborate(self, platform):
         m = Module()
 
         di = Signal(4)
 
-        m.submodules.rs_buffer = rs_buffer = io.Buffer("o", self.ports.rs)
-        m.submodules.rw_buffer = rw_buffer = io.Buffer("o", self.ports.rw)
-        m.submodules.e_buffer = e_buffer = io.Buffer("o", self.ports.e)
-        m.submodules.d_buffer = d_buffer = io.Buffer("io", self.ports.d)
+        m.submodules.rs_buffer = rs_buffer = io.Buffer("o", self._ports.rs)
+        m.submodules.rw_buffer = rw_buffer = io.Buffer("o", self._ports.rw)
+        m.submodules.e_buffer = e_buffer = io.Buffer("o", self._ports.e)
+        m.submodules.d_buffer = d_buffer = io.Buffer("io", self._ports.d)
         m.d.comb += d_buffer.oe.eq(~rw_buffer.o)
         m.submodules += cdc.FFSynchronizer(d_buffer.i, di)
 
-        rx_setup_cyc = math.ceil(60e-9 * self.sys_clk_freq)
-        e_pulse_cyc  = math.ceil(500e-9 * self.sys_clk_freq)
-        e_wait_cyc   = math.ceil(700e-9 * self.sys_clk_freq)
-        cmd_wait_cyc = math.ceil(1.52e-3 * self.sys_clk_freq)
+        rx_setup_cyc = math.ceil(60e-9 * self._sys_clk_freq)
+        e_pulse_cyc  = math.ceil(500e-9 * self._sys_clk_freq)
+        e_wait_cyc   = math.ceil(700e-9 * self._sys_clk_freq)
+        cmd_wait_cyc = math.ceil(1.52e-3 * self._sys_clk_freq)
         timer        = Signal(range(max([rx_setup_cyc, e_pulse_cyc, e_wait_cyc, cmd_wait_cyc])))
 
         cmd  = Signal(8)
@@ -89,12 +97,12 @@ class HD44780Subtarget(Elaboratable):
         wdata = Signal(8)
         msb  = Signal()
 
-        with m.FSM() as fsm:
+        with m.FSM():
             with m.State("IDLE"):
                 m.d.sync += e_buffer.o.eq(0)
-                m.d.comb += self.out_fifo.r_en.eq(1)
-                with m.If(self.out_fifo.r_rdy):
-                    m.d.sync += cmd.eq(self.out_fifo.r_data)
+                m.d.comb += self.i_stream.ready.eq(1)
+                with m.If(self.i_stream.valid):
+                    m.d.sync += cmd.eq(self.i_stream.payload)
                     m.next = "COMMAND"
 
             with m.State("COMMAND"):
@@ -110,9 +118,9 @@ class HD44780Subtarget(Elaboratable):
                     m.d.sync += timer.eq(rx_setup_cyc)
                     m.next = "READ-SETUP"
                 with m.Else():
-                    m.d.comb += self.out_fifo.r_en.eq(1)
-                    with m.If(self.out_fifo.r_rdy):
-                        m.d.sync += wdata.eq(self.out_fifo.r_data)
+                    m.d.comb += self.i_stream.ready.eq(1)
+                    with m.If(self.i_stream.valid):
+                        m.d.sync += wdata.eq(self.i_stream.payload)
                         m.next = "WRITE"
 
             with m.State("WRITE"):
@@ -173,10 +181,10 @@ class HD44780Subtarget(Elaboratable):
             with m.State("READ-PROCESS"):
                 with m.If(cmd & XFER_BIT_DATA):
                     m.d.comb += [
-                        self.in_fifo.w_data.eq(rdata),
-                        self.in_fifo.w_en.eq(1),
+                        self.o_stream.payload.eq(rdata),
+                        self.o_stream.valid.eq(1),
                     ]
-                    with m.If(self.in_fifo.w_rdy):
+                    with m.If(self.o_stream.ready):
                         m.next = "WAIT"
                 with m.Else():
                     # done reading status register, ignore it and continue
@@ -191,7 +199,109 @@ class HD44780Subtarget(Elaboratable):
         return m
 
 
-class DisplayHD44780Applet(GlasgowApplet):
+class DisplayHD44780Interface:
+    def __init__(self, logger: logging.Logger, assembly: AbstractAssembly, *,
+                 rs: GlasgowPin, rw: GlasgowPin, e: GlasgowPin, d):
+        self._logger = logger
+        self._level  = logging.DEBUG if self._logger.name == __name__ else logging.TRACE
+
+        ports = assembly.add_port_group(rs=rs, rw=rw, e=e, d=d)
+        component = assembly.add_submodule(
+            HD44780Component(ports, sys_clk_freq=1.0 / assembly.sys_clk_period))
+        self._pipe = assembly.add_inout_pipe(component.o_stream, component.i_stream)
+
+    def _log(self, message: str, *args):
+        self._logger.log(self._level, "HD44780: " + message, *args)
+
+    async def init(self):
+        """Reset the controller into 4-bit mode and apply default modes.
+
+        Performs the documented power-on initialization sequence: forces 4-bit interface mode
+        from any prior state, configures 2-line / 5x8 font, enables the display with a blinking
+        cursor, clears the display, and sets entry mode to auto-incrementing cursor position.
+        """
+        self._log("init")
+        # HD44780 may be in either 4-bit or 8-bit mode and we don't know which.
+        # The following sequence brings it to 4-bit mode regardless of which one it was in.
+        await self._pipe.send([
+            XFER_INIT, 0x03, XFER_WAIT,  # CMD_FUNCTION_SET|BIT_IFACE_8BIT, CMD_CURSOR_HOME, or
+                                         # the second nibble of an unknown command/data
+            XFER_INIT, 0x03, XFER_WAIT,  # CMD_FUNCTION_SET|BIT_IFACE_8BIT, CMD_CURSOR_HOME, or
+                                         # the second nibble of CMD_FUNCTION_SET (set bits ignored)
+            XFER_INIT, 0x03, XFER_WAIT,  # CMD_FUNCTION_SET|BIT_IFACE_8BIT
+            XFER_INIT, 0x02, XFER_POLL,  # CMD_FUNCTION_SET (now in 4-bit mode)
+        ])
+        await self.set_function(lines=2)
+        await self.set_display(on=True, blink=True)
+        await self.clear()
+        await self.set_entry_mode(increment=True)
+        await self._pipe.flush()
+
+    async def command(self, byte: int):
+        """Send a single command byte and wait for the busy flag to clear."""
+        assert byte in range(0x100)
+        await self._pipe.send([XFER_COMMAND, byte, XFER_POLL])
+
+    async def write(self, data: bytes):
+        """Write ``data`` to the current DDRAM/CGRAM address, polling busy after each byte."""
+        self._log("write %r", bytes(data))
+        opcodes = bytearray()
+        for byte in data:
+            opcodes += bytes([XFER_WRITE, byte, XFER_POLL])
+        await self._pipe.send(opcodes)
+        await self._pipe.flush()
+
+    async def read(self, count: int) -> bytes:
+        """Read ``count`` bytes from the current DDRAM/CGRAM address."""
+        opcodes = bytearray()
+        for _ in range(count):
+            opcodes += bytes([XFER_READ, XFER_POLL])
+        await self._pipe.send(opcodes)
+        await self._pipe.flush()
+        data = bytes(await self._pipe.recv(count))
+        self._log("read %r", data)
+        return data
+
+    async def clear(self):
+        """Clear the display and return the cursor to the home position."""
+        await self.command(CMD_CLEAR_DISPLAY)
+
+    async def home(self):
+        """Return the cursor to the home position without clearing the display."""
+        await self.command(CMD_CURSOR_HOME)
+
+    async def set_cursor(self, address: int):
+        """Move the cursor to DDRAM ``address``."""
+        assert address in range(0x80)
+        await self.command(CMD_DDRAM_ADDRESS | address)
+
+    async def move_cursor(self, line: int, column: int = 0):
+        """Move the cursor to ``column`` of ``line`` (0-indexed) on a 1- or 2-line display."""
+        assert line in (0, 1)
+        await self.set_cursor((0x40 if line else 0x00) | column)
+
+    async def set_entry_mode(self, *, increment: bool = True, shift: bool = False):
+        """Configure cursor advance direction and display shift on write."""
+        await self.command(CMD_ENTRY_MODE |
+            (BIT_CURSOR_INC_POS if increment else 0) |
+            (BIT_DISPLAY_SHIFT  if shift     else 0))
+
+    async def set_display(self, *, on: bool = True, cursor: bool = False, blink: bool = False):
+        """Configure display power, cursor visibility, and blink."""
+        await self.command(CMD_DISPLAY_ON_OFF |
+            (BIT_DISPLAY_ON   if on     else 0) |
+            (BIT_CURSOR_ON    if cursor else 0) |
+            (BIT_CURSOR_BLINK if blink  else 0))
+
+    async def set_function(self, *, lines: int = 2, font_5x10: bool = False):
+        """Configure line count (1 or 2) and font (5x8 or 5x10) in 4-bit interface mode."""
+        assert lines in (1, 2)
+        await self.command(CMD_FUNCTION_SET |
+            (BIT_DISPLAY_2_LINE if lines == 2 else 0) |
+            (BIT_FONT_5X10_DOTS if font_5x10  else 0))
+
+
+class DisplayHD44780Applet(GlasgowAppletV2):
     preview = True
     logger = logging.getLogger(__name__)
     help = "display characters on HD44780-compatible LCDs"
@@ -199,88 +309,41 @@ class DisplayHD44780Applet(GlasgowApplet):
     Control HD44780/SED1278/ST7066/KS0066-compatible displays via a 4-bit bus.
 
     Port pins should be connected to display pins as follows: RS->4, RW->5, E->6,
-    D->11,12,13,14. Port voltage is set to 5.0 V.
+    D->11,12,13,14. Use ``-V 5.0`` to drive the bus at 5 V.
     """
     # The revA/B level shifters interact very badly with the input cascade of most such displays,
     # causing severe glitching.
     required_revision = "C0"
+    display_iface: DisplayHD44780Interface
 
     @classmethod
     def add_build_arguments(cls, parser, access):
-        access.add_build_arguments(parser)
+        access.add_voltage_argument(parser)
         access.add_pins_argument(parser, "rs", default=True)
         access.add_pins_argument(parser, "rw", default=True)
-        access.add_pins_argument(parser, "e", default=True)
-        access.add_pins_argument(parser, "d", width=4, default=True)
+        access.add_pins_argument(parser, "e",  default=True)
+        access.add_pins_argument(parser, "d",  width=4, default=True)
 
-    def build(self, target, args):
-        self.mux_interface = iface = target.multiplexer.claim_interface(self, args)
-        iface.add_subtarget(HD44780Subtarget(
-            ports=iface.get_port_group(
-                rs=args.rs,
-                rw=args.rw,
-                e=args.e,
-                d=args.d,
-            ),
-            out_fifo=iface.get_out_fifo(),
-            in_fifo=iface.get_in_fifo(),
-            sys_clk_freq=target.sys_clk_freq,
-        ))
+    def build(self, args):
+        with self.assembly.add_applet(self):
+            self.assembly.use_voltage(args.voltage)
+            self.display_iface = DisplayHD44780Interface(
+                self.logger, self.assembly,
+                rs=args.rs, rw=args.rw, e=args.e, d=args.d)
+
+    async def setup(self, args):
+        await asyncio.sleep(0.040)
+        await self.display_iface.init()
 
     @classmethod
-    def add_run_arguments(cls, parser, access):
+    def add_run_arguments(cls, parser):
         parser.add_argument(
-            "--reset", default=False, action="store_true",
-            help="power-cycle the port on startup")
+            "message", metavar="MESSAGE", nargs="?", default="Hello, World!",
+            help="text to display (default: %(default)r)")
 
-    async def run(self, device, args):
-        iface = await device.demultiplexer.claim_interface(self, self.mux_interface, args=None)
-
-        if args.reset:
-            await device.set_voltage("AB", 0.0)
-            await asyncio.sleep(0.3)
-        await device.set_voltage("AB", 5.0)
-        await asyncio.sleep(0.040) # wait 40ms after reset
-
-        # TODO: abstract this away into a HD44780Interface
-        async def init(command, poll):
-            await iface.write([XFER_INIT, command, XFER_POLL if poll else XFER_WAIT])
-
-        async def cmd(command):
-            await iface.write([XFER_COMMAND, command, XFER_POLL])
-
-        async def data(bytes):
-            for byte in bytes:
-                await iface.write([XFER_WRITE, byte, XFER_POLL])
-
-        # HD44780 may be in either 4-bit or 8-bit mode and we don't know which.
-        # The following sequence brings it to 4-bit mode regardless of which one it was in.
-        await init(0x03, poll=False) # either CMD_FUNCTION_SET|BIT_IFACE_8BIT or CMD_CURSOR_HOME
-                                     # or the second nibble of an unknown command/data
-        await init(0x03, poll=False) # either CMD_FUNCTION_SET|BIT_IFACE_8BIT or CMD_CURSOR_HOME
-                                     # or the second nibble of CMD_FUNCTION_SET (the set bits
-                                     # are ignored)
-        await init(0x03, poll=False) # CMD_FUNCTION_SET|BIT_IFACE_8BIT
-        await init(0x02, poll=True)  # CMD_FUNCTION_SET
-
-        await cmd(CMD_FUNCTION_SET|BIT_DISPLAY_2_LINE)
-        await cmd(CMD_DISPLAY_ON_OFF|BIT_DISPLAY_ON|BIT_CURSOR_BLINK)
-        await cmd(CMD_CLEAR_DISPLAY)
-        await cmd(CMD_ENTRY_MODE|BIT_CURSOR_INC_POS)
-        await data(b"Hello")
-        await cmd(CMD_DDRAM_ADDRESS|0x40)
-        await data(b"  World")
-        await iface.flush()
-        await asyncio.sleep(1)
-
-        from datetime import datetime
-        while True:
-            await asyncio.sleep(1)
-            await cmd(CMD_DDRAM_ADDRESS|0x00)
-            await data(datetime.now().strftime("%H:%M:%S").encode("ascii"))
-            await cmd(CMD_DDRAM_ADDRESS|0x40)
-            await data(datetime.now().strftime("%y-%m-%d").encode("ascii"))
-            await iface.flush()
+    async def run(self, args):
+        await self.display_iface.clear()
+        await self.display_iface.write(args.message.encode("ascii", errors="replace"))
 
     @classmethod
     def tests(cls):
