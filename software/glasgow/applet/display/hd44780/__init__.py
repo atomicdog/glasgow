@@ -232,12 +232,16 @@ class DisplayHD44780Interface:
     def _log(self, message: str, *args):
         self._logger.log(self._level, "HD44780: " + message, *args)
 
-    async def init(self):
+    async def init(self, *, lines: int = 2, font_5x10: bool = False):
         """Reset the controller into 4-bit mode and apply default modes.
 
         Performs the documented power-on initialization sequence: forces 4-bit interface mode
-        from any prior state, configures 2-line / 5x8 font, enables the display with a blinking
-        cursor, clears the display, and sets entry mode to auto-incrementing cursor position.
+        from any prior state, configures ``lines`` and the font, enables the display with a
+        blinking cursor, clears the display, and sets entry mode to auto-incrementing cursor
+        position.
+
+        The line count and font can only be chosen here: the HD44780 does not accept a function
+        set instruction after initialization, except to change the interface width.
         """
         self._log("init")
         # HD44780 may be in either 4-bit or 8-bit mode and we don't know which.
@@ -250,7 +254,7 @@ class DisplayHD44780Interface:
             XFER_INIT, 0x03, XFER_WAIT,  # CMD_FUNCTION_SET|BIT_IFACE_8BIT
             XFER_INIT, 0x02, XFER_POLL,  # CMD_FUNCTION_SET (now in 4-bit mode)
         ])
-        await self.set_function(lines=2)
+        await self.set_function(lines=lines, font_5x10=font_5x10)
         await self.set_display(on=True, blink=True)
         await self.clear()
         await self.set_entry_mode(increment=True)
@@ -388,19 +392,83 @@ class DisplayHD44780Applet(GlasgowAppletV2):
                 self.logger, self.assembly,
                 rs=args.rs, rw=args.rw, e=args.e, d=args.d)
 
+    @classmethod
+    def add_setup_arguments(cls, parser):
+        parser.add_argument(
+            "--tall", default=False, action="store_true",
+            help="use 1-line mode with the 5x10 font (shows the descenders of codes 0xE0-0xFF; "
+                 "changes multiplex duty, so V0 likely needs retuning)")
+
     async def setup(self, args):
         await asyncio.sleep(0.040)
-        await self.display_iface.init()
+        if args.tall:
+            await self.display_iface.init(lines=1, font_5x10=True)
+        else:
+            await self.display_iface.init()
 
     @classmethod
     def add_run_arguments(cls, parser):
-        parser.add_argument(
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument(
             "message", metavar="MESSAGE", nargs="?", default="Hello, World!",
             help="text to display (default: %(default)r)")
+        mode.add_argument(
+            "--fill", metavar="BYTE", nargs="?", const=0xFF, default=None,
+            type=lambda value: int(value, 0),
+            help="fill every DDRAM position with BYTE (default: 0xFF, a solid block) "
+                 "instead of showing a message")
+        mode.add_argument(
+            "--charset", metavar="PAGE", default=None, type=int,
+            help="show character codes PAGE*40 .. PAGE*40+39 (20 per line, pages 0-6; with "
+                 "--tall, 20 codes per page on line 1, pages 0-12) instead of showing a message")
 
     async def run(self, args):
+        if args.fill is not None:
+            await self._run_fill(args.fill)
+        elif args.charset is not None:
+            await self._run_charset(args.charset, tall=args.tall)
+        else:
+            await self.display_iface.clear()
+            await self.display_iface.write(args.message.encode("ascii", errors="replace"))
+
+    async def _setup_static(self):
+        # Cursor and blink off, so neither masks a character cell.
+        await self.display_iface.set_display(on=True)
         await self.display_iface.clear()
-        await self.display_iface.write(args.message.encode("ascii", errors="replace"))
+        await self.display_iface.set_entry_mode(increment=True)
+
+    async def _run_fill(self, byte):
+        if byte not in range(0x100):
+            raise GlasgowAppletError(f"fill byte {byte:#x} is out of range 0x00..0xFF")
+        await self._setup_static()
+        # Write all 40 addresses of each line, not just 20, so every visible position is
+        # covered even if this display maps its characters unusually.
+        for line_address in (0x00, 0x40):
+            await self.display_iface.set_cursor(line_address)
+            await self.display_iface.write(bytes([byte]) * 40)
+        self.logger.info("filled display with %#04x", byte)
+
+    async def _run_charset(self, page, *, tall):
+        # In 1-line mode only the first line is visible, so a page is half as long.
+        lines = (0x00,) if tall else (0x00, 0x40)
+        page_size = 20 * len(lines)
+        last_page = 0xFF // page_size
+        if page not in range(last_page + 1):
+            raise GlasgowAppletError(f"charset page {page} is out of range 0..{last_page}")
+        await self._setup_static()
+        first = page * page_size
+        for index, line_address in enumerate(lines):
+            start = first + index * 20
+            codes = bytes(range(start, min(start + 20, 0x100)))
+            if not codes:
+                continue
+            await self.display_iface.set_cursor(line_address)
+            await self.display_iface.write(codes)
+            self.logger.info("line %d: codes %#04x..%#04x (left to right)",
+                             index + 1, codes[0], codes[-1])
+        if first < 0x10:
+            self.logger.info("codes 0x00..0x0f show CGRAM (user-defined, random at "
+                             "power-up), not the character ROM")
 
     @classmethod
     def tests(cls):
