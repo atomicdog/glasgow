@@ -28,6 +28,7 @@ XFER_BIT_DATA = 0b0001
 XFER_BIT_READ = 0b0010
 XFER_BIT_HALF = 0b0100
 XFER_BIT_WAIT = 0b1000
+XFER_BIT_SYNC = 0b10000
 
 XFER_COMMAND  = 0
 XFER_POLL     = XFER_BIT_READ
@@ -35,6 +36,7 @@ XFER_WRITE    = XFER_BIT_DATA
 XFER_READ     = XFER_BIT_DATA|XFER_BIT_READ
 XFER_INIT     = XFER_BIT_HALF
 XFER_WAIT     = XFER_BIT_WAIT
+XFER_SYNC     = XFER_BIT_SYNC
 
 # HD44780 commands
 CMD_CLEAR_DISPLAY  = 0b00000001
@@ -111,7 +113,9 @@ class HD44780Component(wiring.Component):
                     rs_buffer.o.eq((cmd & XFER_BIT_DATA) != 0),
                     rw_buffer.o.eq((cmd & XFER_BIT_READ) != 0),
                 ]
-                with m.If(cmd & XFER_BIT_WAIT):
+                with m.If(cmd & XFER_BIT_SYNC):
+                    m.next = "SYNC"
+                with m.Elif(cmd & XFER_BIT_WAIT):
                     m.d.sync += timer.eq(cmd_wait_cyc)
                     m.next = "WAIT"
                 with m.Elif(cmd & XFER_BIT_READ):
@@ -190,6 +194,16 @@ class HD44780Component(wiring.Component):
                     # done reading status register, ignore it and continue
                     m.next = "WAIT"
 
+            with m.State("SYNC"):
+                # Commands run in order, so reaching this one means every earlier command has
+                # completed on the bus; tell the host so.
+                m.d.comb += [
+                    self.o_stream.payload.eq(0),
+                    self.o_stream.valid.eq(1),
+                ]
+                with m.If(self.o_stream.ready):
+                    m.next = "IDLE"
+
             with m.State("WAIT"):
                 with m.If(timer == 0):
                     m.next = "IDLE"
@@ -235,21 +249,41 @@ class DisplayHD44780Interface:
         await self.set_display(on=True, blink=True)
         await self.clear()
         await self.set_entry_mode(increment=True)
+        await self.synchronize()
+
+    async def synchronize(self):
+        """Synchronization barrier.
+
+        Ensures that once this method returns, all previously submitted operations have completed
+        on the bus. Flushing the pipe is not enough: it only hands the commands to the device, and
+        any that are still queued there when the applet exits are discarded.
+        """
+        self._log("sync-o")
+        await self._pipe.send([XFER_SYNC])
         await self._pipe.flush()
+        await self._pipe.recv(1)
+        self._log("sync-i")
 
     async def command(self, byte: int):
-        """Send a single command byte and wait for the busy flag to clear."""
+        """Queue a single command byte, followed by waiting for the busy flag to clear.
+
+        The command is not guaranteed to have been executed until :meth:`write`, :meth:`read`, or
+        :meth:`synchronize` is called.
+        """
         assert byte in range(0x100)
         await self._pipe.send([XFER_COMMAND, byte, XFER_POLL])
 
     async def write(self, data: bytes):
-        """Write ``data`` to the current DDRAM/CGRAM address, polling busy after each byte."""
+        """Write ``data`` to the current DDRAM/CGRAM address, polling busy after each byte.
+
+        Returns once the data (and any previously queued commands) has been written.
+        """
         self._log("write %r", bytes(data))
         opcodes = bytearray()
         for byte in data:
             opcodes += bytes([XFER_WRITE, byte, XFER_POLL])
         await self._pipe.send(opcodes)
-        await self._pipe.flush()
+        await self.synchronize()
 
     async def read(self, count: int) -> bytes:
         """Read ``count`` bytes from the current DDRAM/CGRAM address."""
