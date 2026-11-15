@@ -1,0 +1,361 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2020—2026, Glasgow Interface Explorer contributors
+# This file is distributed under the same license as the Glasgow Interface Explorer package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: Glasgow Interface Explorer \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-10-30 16:07+0800\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: cn\n"
+"Language-Team: cn <LL@li.org>\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../../src/applets/interface/i2c_controller.rst:2
+msgid "``i2c-controller``"
+msgstr ""
+
+#: ../../src/applets/interface/i2c_controller.rst:5
+msgid "CLI reference"
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "glasgow run i2c-controller"
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "Initiate transactions on the I²C bus."
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "The following optional bus features are supported:"
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "Clock stretching"
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "Device ID"
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "usage: glasgow run i2c-controller [-h] [-V SPEC] [--scl PIN] [--sda PIN] [-f FREQ] OPERATION ..."
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "show this help message and exit"
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "configure I/O port voltage to SPEC (e.g.: '3.3', 'A=5.0,B=3.3', 'A=SA')"
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "bind the applet I/O line 'scl' to PIN (default: 'A0', required)"
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "bind the applet I/O line 'sda' to PIN (default: 'A1', required)"
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "set SCL frequency to FREQ kHz (default: 100, range: 100...4000)"
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "glasgow run i2c-controller scan"
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "usage: glasgow run i2c-controller scan [-h] [--device-id] [--probe] [--accept-risk]"
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "read device ID from devices responding to scan"
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "(DANGEROUS) attempt to detect device identity by probing known registers"
+msgstr ""
+
+#: ../../<autoprogram>:1
+msgid "accept risks inherent in blindly probing I²C devices"
+msgstr ""
+
+#: ../../src/applets/interface/i2c_controller.rst:14
+msgid "API reference"
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.clock:1 of
+msgid "SCL clock divisor."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.transaction:1
+#: of
+msgid "Perform a transaction."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.transaction:3
+#: of
+msgid "While a transaction is active, calls to :meth:`write` and :meth:`read` do not generate a STOP condition; only one STOP condition is generated once the transaction ends. This also means that each call to :meth:`write` or :meth:`read` after the first such call in a transaction will generate a repeated START condition."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.transaction:8
+#: of
+msgid "For example, to perform ``S 0x50 nW 0x01 A Sr 0x50 R 0x?? nA 0x?? P`` (read of two bytes from a 24-series single address byte EEPROM, starting at address 0x01), use the following code:"
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.transaction:12
+#: of
+msgid ""
+"async with iface.transaction():\n"
+"    await iface.write(0x50, [0x01])\n"
+"    data = await iface.read(0x50, 2)"
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.transaction:18
+#: of
+msgid "An empty transaction (where the body does not call :meth:`write` or :meth:`read`) is allowed and produces no bus activity. (A START condition followed by a STOP condition is prohibited by the I²C specification.)"
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.write:1 of
+msgid "Write bytes."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.write:3 of
+msgid "Generates a START condition followed by a WRITE target address (:py:`(address << 1) | 0`), writes data, then generates a STOP condition (unless used within a transaction)."
+msgstr ""
+
+#: ../../src/applets/interface/i2c_controller.rst
+msgid "Raises"
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.write:6 of
+msgid "If either the target address or the written data receives a not-acknowledgement."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.read:1 of
+msgid "Read bytes."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.read:3 of
+msgid "Generates a START condition followed by a READ target address (:py:`(address << 1) | 1`), reads data, then generates a STOP condition (unless used within a transaction)."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.read:6 of
+msgid "The I²C bus design requires :py:`count` to be 1 or more."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.read:8 of
+msgid "If the target address receives a not-acknowledgement."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.ping:1 of
+msgid "Check address for presence."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.ping:3 of
+msgid "Generates a START condition followed by a WRITE target address, then generates a STOP condition (unless used within a transaction). This is done using a :meth:`write` call with no data."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.ping:7 of
+msgid "Returns :py:`True` if the target adddress receives an acknowledgement, :py:`False` otherwise."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.scan:1 of
+msgid "Scan address range for presence."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.scan:3 of
+msgid "Calls :meth:`ping` for each of :py:`addresses`. The default address range includes every non-reserved I²C address."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.scan:6 of
+msgid "Returns the set of addresses receiving an acknowledgement."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.device_id:1
+#: of
+msgid "Retrieve Device ID."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.device_id:3
+#: of
+msgid "The standard I²C Device ID command (which uses the reserved address :py:`0b1111_100`) must not be confused with various vendor-specific device identifiers (which use a vendor-specific mechanism). This command is optional and rarely implemented."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.device_id:7
+#: of
+msgid "Returns a 3-tuple :py:`(manufacturer, part_ident, revision)`."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.device_id:9
+#: of
+msgid "If the command is not implemented."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.probe:1 of
+msgid "Run a probe sequence."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.probe:3 of
+msgid "Executes the :py:`sequence` against an I²C target at :py:`address`."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.probe:7 of
+msgid "This is an **inherently dangerous** action. If the device at :py:`address` does not conform to the assumptions used when designing :py:`sequence`, the outcome is unpredictable and may cause damage to the device and/or the assembly it is a part of."
+msgstr ""
+
+#: glasgow.applet.interface.i2c_controller.I2CControllerInterface.probe:11 of
+msgid "Returns :py:`True` if the sequence matches, :py:`False` otherwise."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:1 of
+msgid "One step of a device probe sequence."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:3 of
+msgid "Describes an action taken by an I²C controller taken to check whether a specific I²C target address matches the identity of a particular chip."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:6 of
+msgid "While probe sequences can be created by constructing the underlying Python objects, it is recomended to use :meth:`parse` with a compact string representation. Not all probe sequences are well-formed; use :meth:`verify` to ensure that a sequence describes a legal I²C transaction."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:10 of
+msgid "The string representation is a whitespace-separated sequence of the following tokens (chosen to resemble the diagrams in the I²C specification):"
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:13 of
+msgid "``S``: START condition."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:14 of
+msgid "``Sr``: repeated START condition."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:15 of
+msgid "``P``: STOP condition."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:16 of
+msgid "``AW``: WRITE target address."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:17 of
+msgid "``AR``: READ target address."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:18 of
+msgid "``0dDDD`` where ``DDD`` is a 1 to 3 digit decimal number: data to read or write, in decimal."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:19 of
+msgid "``0xHH`` where ``H`` is a hex digit or ``?``: data to read or write, in hexadecimal."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:20 of
+msgid "``0bBBBBBBBB`` where ``B`` is a binary digit or ``?``: data to read or write, in binary."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:22 of
+msgid "The ``AW`` and ``AR`` tokens refer to the actual device address, which is not known until the moment when the probing is done; probe sequences are address-independent."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:25 of
+msgid "Consider the following example probe sequences:"
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:27 of
+msgid "``S AW 0xD0 Sr AR 0x60 P``: detects Bosch BME280 sensors by writing :py:`0xD0` to select the register, then reading the register value and comparing it with :py:`0x60`."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep:29 of
+msgid "``S AW 117 Sr AR 0b?110100? P``: detects InvenSense MPU-60X0 by writing :py:`117` to select the register, then reading the register value and comparing it with :py:`0b01101000` while masking off (ignoring) the first and last bit."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep.Type:1 of
+msgid "Valid values are as follows:"
+msgstr ""
+
+#: ../../docstring glasgow.arch.i2c.ProbeStep.type:1 of
+msgid "Step type."
+msgstr ""
+
+#: ../../docstring glasgow.arch.i2c.ProbeStep.data:1 of
+msgid "Data bytes. Only present if :py:`type in (Type.DataWrite, Type.DataRead)`."
+msgstr ""
+
+#: ../../docstring glasgow.arch.i2c.ProbeStep.mask:1 of
+msgid "Mask bytes. Only present if :py:`type in (Type.MaskWrite, Type.MaskRead)`."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep.parse:1 of
+msgid "Parse a string into a probe sequence."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep.parse:3 of
+msgid "Returns a sequence of steps corresponding to :py:`source`. Does not perform any semantic correctness checks; use the :meth:`check` method for that."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep.parse:6 of
+msgid "If the syntax of :py:`source` is invalid."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep.check:1 of
+msgid "Verify well-formedness of a probe sequence."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep.check:3 of
+msgid "If the sequence is not allowed by the I²C specification."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep.__str__:1 of
+msgid "Unparse the step."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeStep.__str__:3 of
+msgid "Converts the step to a representation recognized by :meth:`parse`."
+msgstr ""
+
+#: ../../docstring glasgow.arch.i2c.ProbeDevice.vendor:1 of
+msgid "Vendor name."
+msgstr ""
+
+#: ../../docstring glasgow.arch.i2c.ProbeDevice.vendor:3 of
+msgid "If the company has been acquired, list the old and the new names separated by ``/``, e.g.: ``InvenSense/TDK``."
+msgstr ""
+
+#: ../../docstring glasgow.arch.i2c.ProbeDevice.product:1 of
+msgid "Product name."
+msgstr ""
+
+#: ../../docstring glasgow.arch.i2c.ProbeDevice.product:3 of
+msgid "If the probe sequence identifies a set of products, separate every product name by ``/``. e.g.: ``FUSB302BMPX/FUSB302BVMPX/FUSB302BUCX``."
+msgstr ""
+
+#: ../../docstring glasgow.arch.i2c.ProbeDevice.addresses:1 of
+msgid "Set of every I2C address the device can be configured to use."
+msgstr ""
+
+#: ../../docstring glasgow.arch.i2c.ProbeDevice.sequence:1 of
+msgid "Probe sequence positively identifying this specific device."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeDevice.name:1 of
+msgid "Device name."
+msgstr ""
+
+#: glasgow.arch.i2c.ProbeDevice.name:3 of
+#, python-brace-format
+msgid "Returns :py:`f\"{self.vendor} {self.product}\"`."
+msgstr ""
+
