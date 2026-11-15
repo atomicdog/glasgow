@@ -21,9 +21,10 @@ class DisplayHD44780AppletTestCase(GlasgowAppletV2TestCase, applet=DisplayHD4478
                 ctx.set(busy_flag, self.busy_cycles > 0)
         assembly.add_testbench(display, background=True)
 
-    # `setup` waits 40 ms of wall-clock time for the display to power up, which the simulator
-    # cannot do (and does not need).
+    # `setup` waits 40 ms of wall-clock time for the display to power up, and `synchronize` times
+    # out in wall-clock time; neither works under the simulator, which has no event loop.
     @mock.patch("asyncio.sleep", new=mock.AsyncMock())
+    @mock.patch("asyncio.wait_for", new=lambda awaitable, timeout: awaitable)
     @applet_v2_simulation_test(prepare=setup_busy_display)
     async def test_write_completes(self, applet, ctx):
         # `write` must not return until the display has finished with every byte: the CLI resets

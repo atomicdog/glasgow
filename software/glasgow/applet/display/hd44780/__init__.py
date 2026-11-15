@@ -16,11 +16,11 @@ from amaranth.lib import io, cdc, wiring, stream
 from amaranth.lib.wiring import In, Out
 
 from glasgow.support import logging
-from glasgow.abstract import AbstractAssembly, GlasgowPin
-from glasgow.applet import GlasgowAppletV2
+from glasgow.abstract import AbstractAssembly, GlasgowPin, GlasgowVio
+from glasgow.applet import GlasgowAppletV2, GlasgowAppletError
 
 
-__all__ = ["DisplayHD44780Interface"]
+__all__ = ["DisplayHD44780Error", "DisplayHD44780Interface"]
 
 
 # FPGA commands
@@ -213,11 +213,16 @@ class HD44780Component(wiring.Component):
         return m
 
 
+class DisplayHD44780Error(GlasgowAppletError):
+    pass
+
+
 class DisplayHD44780Interface:
     def __init__(self, logger: logging.Logger, assembly: AbstractAssembly, *,
-                 rs: GlasgowPin, rw: GlasgowPin, e: GlasgowPin, d):
-        self._logger = logger
-        self._level  = logging.DEBUG if self._logger.name == __name__ else logging.TRACE
+                 rs: GlasgowPin, rw: GlasgowPin, e: GlasgowPin, d, timeout: float = 1.0):
+        self._logger  = logger
+        self._level   = logging.DEBUG if self._logger.name == __name__ else logging.TRACE
+        self._timeout = timeout
 
         ports = assembly.add_port_group(rs=rs, rw=rw, e=e, d=d)
         component = assembly.add_submodule(
@@ -257,11 +262,24 @@ class DisplayHD44780Interface:
         Ensures that once this method returns, all previously submitted operations have completed
         on the bus. Flushing the pipe is not enough: it only hands the commands to the device, and
         any that are still queued there when the applet exits are discarded.
+
+        Raises :class:`DisplayHD44780Error` if the operations do not complete within the timeout
+        given to the constructor. Every command waits for the busy flag to clear, so this happens
+        when the display is not powered, not connected, or I/O voltage is off; the interface is
+        unusable afterwards.
         """
+        async def barrier():
+            await self._pipe.send([XFER_SYNC])
+            await self._pipe.flush()
+            await self._pipe.recv(1)
+
         self._log("sync-o")
-        await self._pipe.send([XFER_SYNC])
-        await self._pipe.flush()
-        await self._pipe.recv(1)
+        try:
+            await asyncio.wait_for(barrier(), timeout=self._timeout)
+        except TimeoutError:
+            raise DisplayHD44780Error(
+                f"display did not respond within {self._timeout} s; check that it is powered "
+                f"and connected, and that I/O voltage is on (see -V)") from None
         self._log("sync-i")
 
     async def command(self, byte: int):
@@ -343,7 +361,11 @@ class DisplayHD44780Applet(GlasgowAppletV2):
     Control HD44780/SED1278/ST7066/KS0066-compatible displays via a 4-bit bus.
 
     Port pins should be connected to display pins as follows: RS->4, RW->5, E->6,
-    D->11,12,13,14. Use ``-V 5.0`` to drive the bus at 5 V.
+    D->11,12,13,14.
+
+    I/O voltage defaults to 5.0 V on ports A and B, since most such displays need it. Override it
+    with ``-V``; for example, ``-V A=SA`` follows a display that has its own supply, sensed on
+    port A's Vsense pin.
     """
     # The revA/B level shifters interact very badly with the input cascade of most such displays,
     # causing severe glitching.
@@ -353,6 +375,7 @@ class DisplayHD44780Applet(GlasgowAppletV2):
     @classmethod
     def add_build_arguments(cls, parser, access):
         access.add_voltage_argument(parser)
+        parser.set_defaults(voltage=GlasgowVio.parse("5.0"))
         access.add_pins_argument(parser, "rs", default=True)
         access.add_pins_argument(parser, "rw", default=True)
         access.add_pins_argument(parser, "e",  default=True)
