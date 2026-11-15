@@ -411,7 +411,8 @@ class DisplayHD44780Applet(GlasgowAppletV2):
         mode = parser.add_mutually_exclusive_group()
         mode.add_argument(
             "message", metavar="MESSAGE", nargs="?", default="Hello, World!",
-            help="text to display (default: %(default)r)")
+            help="text to display; a newline starts the second line, e.g. $'one\\ntwo' in bash "
+                 "(default: %(default)r)")
         mode.add_argument(
             "--fill", metavar="BYTE", nargs="?", const=0xFF, default=None,
             type=lambda value: int(value, 0),
@@ -428,8 +429,25 @@ class DisplayHD44780Applet(GlasgowAppletV2):
         elif args.charset is not None:
             await self._run_charset(args.charset, tall=args.tall)
         else:
-            await self.display_iface.clear()
-            await self.display_iface.write(args.message.encode("ascii", errors="replace"))
+            await self._run_message(args.message, tall=args.tall)
+
+    async def _run_message(self, message, *, tall):
+        lines = message.split("\n")
+        # In 1-line mode the second DDRAM line is not displayed.
+        max_lines = 1 if tall else 2
+        if len(lines) > max_lines:
+            raise GlasgowAppletError(
+                f"message has {len(lines)} lines, but the display shows {max_lines}")
+        for index, line in enumerate(lines):
+            # A DDRAM line is 40 characters long; writing past its end spills into the next one.
+            if len(line) > 40:
+                raise GlasgowAppletError(
+                    f"line {index + 1} is {len(line)} characters long, but at most 40 fit")
+        await self.display_iface.clear()
+        for index, line in enumerate(lines):
+            if index > 0:
+                await self.display_iface.move_cursor(index)
+            await self.display_iface.write(line.encode("ascii", errors="replace"))
 
     async def _setup_static(self):
         # Cursor and blink off, so neither masks a character cell.
