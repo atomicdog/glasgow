@@ -17,5 +17,6 @@ MCU/FPGA programming
     xpla3
     mec16xx
     m16c
+    pic_icsp
     nrf24lx1
     stusb4500_nvm
