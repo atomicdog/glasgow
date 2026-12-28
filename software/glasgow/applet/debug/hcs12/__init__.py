@@ -29,7 +29,8 @@ from glasgow.protocol.gdb_remote import GDBRemote, GDBRemoteError
 from glasgow.gateware.bdm import Command, BackgroundDebugComponent
 
 
-__all__ = ["DebugS12Interface", "S12Error", "BDMStatus"]
+__all__ = ["DebugS12Interface", "S12Error", "BDMStatus", "TraceMode",
+           "decode_change_of_flow", "decode_pure_pc"]
 
 
 # BDM registers, reached with the READ_BD/WRITE_BD hardware commands using their 16-bit local
@@ -41,22 +42,78 @@ BDMPPR_addr = 0xFF08 # BDM program page index register
 # S12S DBG module registers (local register space); see MC9S12P128RMV1 §6.3. Used for hardware
 # (comparator) breakpoints. The three comparators A/B/C share the 0x0028..0x002B window, selected
 # by the COMRV field of DBGC1.
-DBGC1_addr   = 0x0020 # ARM (0x80), BDM (0x10), DBGBRK (0x08), COMRV[1:0]
+DBGC1_addr   = 0x0020 # ARM (0x80), TRIG (0x40), BDM (0x10), DBGBRK (0x08), COMRV[1:0]
 DBGSR_addr   = 0x0021 # TBF (0x80), SSF[2:0]
 DBGTCR_addr  = 0x0022 # trace control; 0 disables tracing so a match breaks immediately
+DBGTBH_addr  = 0x0024 # trace buffer read window, high; read/unlocked as an aligned word at 0x0024
+DBGCNT_addr  = 0x0026 # TBF (0x80), CNT[5:0]: number of valid 20-bit trace lines
 DBGSCR_addr  = 0x0027 # state control (DBGSCR1 when COMRV=00): 0 = any match to final state
 DBGACTL_addr = 0x0028 # comparator control (selected by COMRV): COMPE (0x01), TAG (0x20)
 DBGXAH_addr  = 0x0029 # comparator match address bits 17:16
 DBGXAM_addr  = 0x002A # comparator match address bits 15:8
 DBGXAL_addr  = 0x002B # comparator match address bits 7:0
 
-DBGC1_ARM     = 0x80
-DBGC1_BDM     = 0x10
-DBGC1_DBGBRK  = 0x08
-DBGACTL_TAG   = 0x20
-DBGACTL_COMPE = 0x01
+DBGC1_ARM      = 0x80
+DBGC1_TRIG     = 0x40
+DBGC1_BDM      = 0x10
+DBGC1_DBGBRK   = 0x08
+DBGACTL_TAG    = 0x20
+DBGACTL_COMPE  = 0x01
+DBGTCR_TSOURCE = 0x40
+DBGTCR_TALIGN  = 0x01
 
 _DBG_COMPARATORS = 3 # comparators A, B, C -> up to three hardware instruction breakpoints
+
+
+class TraceMode(py_enum.IntEnum):
+    """S12S DBG trace modes; see MC9S12P128RMV1 Table 6-8."""
+
+    NORMAL  = 0 # change-of-flow addresses (source and destination)
+    LOOP1   = 1 # like Normal but consecutive duplicate source addresses are suppressed
+    DETAIL  = 2 # address and data of every memory/register access (half the entries)
+    PURE_PC = 3 # the PC of every executed instruction, compressed
+
+
+def decode_change_of_flow(lines: list[int]) -> list[dict]:
+    """Decode Normal/Loop1 trace lines into change-of-flow program-counter entries.
+
+    Each 20-bit line is one address: PC[15:0] in fields 1:0 and PC[17:16] plus the source/vector
+    information bits in field 2; see MC9S12P128RMV1 §6.4.5.3.
+    """
+    entries = []
+    for line in lines:
+        field2 = (line >> 16) & 0xF
+        entries.append({
+            "pc":  ((field2 & 0x3) << 16) | (line & 0xFFFF),
+            "csd": bool(field2 & 0x8), # destination (vs source) address
+            "cva": bool(field2 & 0x4), # vector address
+        })
+    return entries
+
+
+def decode_pure_pc(lines: list[int], *, tbf: bool = False) -> list[int]:
+    """Decode Compressed Pure PC trace lines into the sequence of executed PC addresses.
+
+    A base line (field 3 = 00) carries a full 18-bit PC; subsequent lines carry 1..3 six-bit
+    increments relative to the base's 64-address range; see MC9S12P128RMV1 §6.4.5.4 Table 6-41.
+    After a rollover (``tbf``) the oldest base may have been overwritten, so increments seen before
+    the first base are dropped, as the reference manual prescribes.
+    """
+    pcs = []
+    base_zero = None
+    for line in lines:
+        inf = (line >> 18) & 0x3
+        if inf == 0b00:
+            base = line & 0x3FFFF
+            base_zero = base & 0x3FFC0 # low six bits form the increment range
+            pcs.append(base)
+        elif base_zero is not None:
+            fields = [line & 0x3F, (line >> 6) & 0x3F, (line >> 12) & 0x3F]
+            count = {0b01: 1, 0b10: 2, 0b11: 3}[inf]
+            for inc in fields[:count]:
+                pcs.append(base_zero | inc)
+    return pcs
+
 
 # Completion delays used when the hardware handshake (ACK) is disabled, in target clock cycles.
 # The S12 reference quotes these in *bus* clocks (150 for a hardware access, 48/36 for firmware
@@ -546,6 +603,68 @@ class DebugS12Interface(GDBRemote):
             await self.write_byte(DBGC1_addr, DBGC1_ARM | DBGC1_BDM | DBGC1_DBGBRK)
         return any_enabled
 
+    # === Execution trace (S12S DBG module) ===
+
+    async def trace_start(self, mode: TraceMode = TraceMode.NORMAL, *,
+                          until: int | None = None):
+        """Arm a tracing session and begin capturing.
+
+        With ``until`` unset the trigger fires immediately (begin alignment), so the buffer fills
+        with execution from the point the target next resumes. With ``until`` set, comparator A
+        tags that address and the session uses end alignment, so the buffer holds the run-up to
+        the first time execution reaches it. Either way a breakpoint into BDM is generated when the
+        session completes, so the caller resumes the target and waits for it to halt.
+        """
+        begin = until is None
+        await self._dbg_disarm()
+        await self.write_byte(DBGTCR_addr,
+            DBGTCR_TSOURCE | (int(mode) << 2) | (DBGTCR_TALIGN if begin else 0))
+        await self.write_byte(DBGSCR_addr, 0x00) # any match in State1 -> final state
+        if until is not None:
+            await self.write_byte(DBGC1_addr, 0x00) # COMRV = 00 (comparator A)
+            await self.write_byte(DBGXAH_addr, (until >> 16) & 0x03)
+            await self.write_byte(DBGXAM_addr, (until >> 8) & 0xFF)
+            await self.write_byte(DBGXAL_addr, until & 0xFF)
+            await self.write_byte(DBGACTL_addr, DBGACTL_COMPE | DBGACTL_TAG)
+        armed = DBGC1_ARM | DBGC1_BDM | DBGC1_DBGBRK
+        await self.write_byte(DBGC1_addr, armed)
+        if begin:
+            # Request an immediate trigger so storage starts at once under begin alignment.
+            await self.write_byte(DBGC1_addr, armed | DBGC1_TRIG)
+
+    async def trace_wait(self, timeout: float = 5.0) -> bool:
+        """Poll until the target halts (the trace session completed). Returns whether it did."""
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            if (await self.read_status()).bdmact:
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    async def trace_count(self) -> tuple[bool, int]:
+        """Return ``(buffer_full, line_count)`` from the trace count register."""
+        count = await self.read_byte(DBGCNT_addr)
+        tbf = bool(count & 0x80)
+        return tbf, (64 if tbf else (count & 0x3F))
+
+    async def trace_read_raw(self) -> tuple[bool, list[int]]:
+        """Read the raw 20-bit trace lines. The module must be halted; it is disarmed here.
+
+        Each line is read as two aligned words through the DBGTB window: the first carries fields
+        1:0 (the low 16 bits), the second carries field 2 in its low nibble. An aligned word write
+        to DBGTB first unlocks the buffer and resets the read pointer to the oldest line.
+        """
+        await self._dbg_disarm()
+        tbf, count = await self.trace_count()
+        await self._hw_write(_HW.WRITE_WORD, DBGTBH_addr, 0x0000) # unlock + rewind pointer
+        lines = []
+        for _ in range(count):
+            word0 = await self._hw_read(_HW.READ_WORD, DBGTBH_addr)
+            word1 = await self._hw_read(_HW.READ_WORD, DBGTBH_addr)
+            lines.append(((word1 & 0xF) << 16) | word0)
+        return tbf, lines
+
     # === GDB remote protocol ===
     #
     # The target description below is a best-effort CPU12 register map (D, X, Y, SP, PC, CCR). It
@@ -806,6 +925,22 @@ class DebugS12Applet(GlasgowAppletV2):
                         "module; use gdb-multiarch set to m68hc12)")
         ServerEndpoint.add_argument(p_gdb, "gdb_endpoint", default="tcp::1234")
 
+        p_trace = p_operation.add_parser(
+            "trace", help="capture an execution trace with the DBG module (experimental; decode "
+                          "not yet verified on hardware)")
+        p_trace.add_argument(
+            "--mode", choices=["normal", "loop1", "pure-pc"], default="normal",
+            help="normal/loop1 record change-of-flow addresses; pure-pc records every PC "
+                 "(default: %(default)s)")
+        p_trace.add_argument(
+            "--until", metavar="ADDRESS", type=address, default=None,
+            help="capture the run-up to the first time PC reaches ADDRESS, instead of forward "
+                 "from the current PC")
+        p_trace.add_argument(
+            "--timeout", metavar="SECONDS", type=float, default=5.0,
+            help="how long to wait for the trace to complete before forcing a halt "
+                 "(default: %(default)s)")
+
     @staticmethod
     def _format_registers(registers: dict[str, int]) -> str:
         return ("PC={PC:04X} D={D:04X} X={X:04X} Y={Y:04X} SP={SP:04X} CCR={CCR:02X}"
@@ -865,6 +1000,31 @@ class DebugS12Applet(GlasgowAppletV2):
                 endpoint = await ServerEndpoint("GDB socket", self.logger, args.gdb_endpoint)
                 while True:
                     await iface.gdb_run(endpoint)
+
+            case "trace":
+                if not (await iface.read_status()).bdmact:
+                    raise S12Error("target is running; use `halt` to stop it before tracing")
+                self.logger.warning("DBG trace capture is experimental and not yet verified "
+                                    "against silicon")
+                mode = {"normal": TraceMode.NORMAL, "loop1": TraceMode.LOOP1,
+                        "pure-pc": TraceMode.PURE_PC}[args.mode]
+                await iface.trace_start(mode, until=args.until)
+                await iface.go()
+                if not await iface.trace_wait(args.timeout):
+                    self.logger.warning("trace did not complete within %.1fs; forcing a halt",
+                                        args.timeout)
+                    await iface.enable_bdm()
+                tbf, lines = await iface.trace_read_raw()
+                self.logger.info("captured %d trace line(s)%s",
+                                 len(lines), " (buffer wrapped)" if tbf else "")
+                if mode is TraceMode.PURE_PC:
+                    for pc in decode_pure_pc(lines, tbf=tbf):
+                        print(f"{pc:05x}")
+                else:
+                    for entry in decode_change_of_flow(lines):
+                        kind = "vector" if entry["cva"] else \
+                               ("dest" if entry["csd"] else "source")
+                        print(f"{entry['pc']:05x}  {kind}")
 
     @classmethod
     def tests(cls):

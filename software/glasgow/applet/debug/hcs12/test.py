@@ -6,7 +6,8 @@ from glasgow.applet import GlasgowAppletV2TestCase, synthesis_test
 from glasgow.protocol.gdb_remote import GDBRemoteError
 
 from . import (DebugS12Applet, DebugS12Interface, S12Error, _HW, _FW,
-               BDMPPR_addr, _DELAY_HW, _DBG_COMPARATORS)
+               BDMPPR_addr, _DELAY_HW, _DBG_COMPARATORS, TraceMode,
+               decode_change_of_flow, decode_pure_pc)
 
 
 class _StubPipe:
@@ -161,6 +162,58 @@ class S12BreakpointTestCase(unittest.IsolatedAsyncioTestCase):
         await iface.target_clear_instr_breakpt(0x2000, 0)
         self.assertEqual(iface._gdb_breakpts, [0x1000, None, 0x3000])
         self.assertEqual(_DBG_COMPARATORS, 3)
+
+
+class S12TraceDecodeTestCase(unittest.TestCase):
+    def test_change_of_flow(self):
+        # line = field2<<16 | PC[15:0]; field2 bit3=CSD (dest), bit2=CVA (vector), 1:0=PC[17:16].
+        lines = [
+            0x1_1234, # field2=0x1 -> PC=0x11234, source
+            0x8_ABCD, # field2=0x8 -> CSD set, PC=0x0ABCD, destination
+            0x4_0400, # field2=0x4 -> CVA set, PC=0x00400, vector
+        ]
+        entries = decode_change_of_flow(lines)
+        self.assertEqual([e["pc"] for e in entries], [0x11234, 0x0ABCD, 0x00400])
+        self.assertEqual([e["csd"] for e in entries], [False, True, False])
+        self.assertEqual([e["cva"] for e in entries], [False, False, True])
+
+    def test_pure_pc(self):
+        # field3 (bits19:18) selects base vs 1/2/3 increments; increments are 6-bit offsets into
+        # the base's 64-address range (low six bits of PC).
+        base = 0x02_040          # 18-bit base PC; base-zero range = 0x02040 & ~0x3F = 0x02040
+        lines = [
+            (0b00 << 18) | base,                               # full base -> 0x02040
+            (0b01 << 18) | 0x05,                               # +1 incr   -> 0x02045
+            (0b11 << 18) | (0x0A << 12) | (0x09 << 6) | 0x08,  # +3 incrs  -> ...08,...09,...0A
+        ]
+        self.assertEqual(decode_pure_pc(lines),
+                         [0x02040, 0x02045, 0x02048, 0x02049, 0x0204A])
+
+    def test_pure_pc_drops_increments_before_first_base(self):
+        # After a wrap the oldest base can be gone; leading increments are dropped.
+        lines = [(0b01 << 18) | 0x05, (0b00 << 18) | 0x02040, (0b01 << 18) | 0x01]
+        self.assertEqual(decode_pure_pc(lines, tbf=True), [0x02040, 0x02041])
+
+
+class S12TraceReadTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_trace_read_raw_framing(self):
+        responses = [
+            bytes([0x01]),             # _dbg_disarm: write DBGC1 = 0
+            bytes([0x01, 0x02, 0x00]), # trace_count: read DBGCNT -> MSB 0x02 (2 lines, TBF clear)
+            bytes([0x01]),             # unlock: WRITE_WORD DBGTB
+            bytes([0x01, 0x12, 0x34]), # line 0 word0 = 0x1234
+            bytes([0x01, 0x00, 0x01]), # line 0 word1 = 0x0001 (field2=1)
+            bytes([0x01, 0xAB, 0xCD]), # line 1 word0 = 0xABCD
+            bytes([0x01, 0x00, 0x08]), # line 1 word1 = 0x0008 (field2=8 -> CSD)
+        ]
+        iface = _make_iface(responses)
+        tbf, lines = await iface.trace_read_raw()
+        self.assertFalse(tbf)
+        self.assertEqual(lines, [0x1_1234, 0x8_ABCD])
+        # The unlock is an aligned WORD write to DBGTB (0x0024).
+        self.assertEqual(iface._pipe.sent[2], bytes(
+            [0x02, _HW.WRITE_WORD, 0x02, 0x00, 0x02, 0x24, 0x02, 0x00, 0x02, 0x00, 0x07]))
+        self.assertEqual(TraceMode.NORMAL, 0)
 
 
 class S12GDBTargetTestCase(unittest.TestCase):
