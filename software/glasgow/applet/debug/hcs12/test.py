@@ -3,8 +3,10 @@ import logging as py_logging
 
 from glasgow.applet import GlasgowAppletV2TestCase, synthesis_test
 
+from glasgow.protocol.gdb_remote import GDBRemoteError
+
 from . import (DebugS12Applet, DebugS12Interface, S12Error, _HW, _FW,
-               BDMPPR_addr, _DELAY_HW)
+               BDMPPR_addr, _DELAY_HW, _DBG_COMPARATORS)
 
 
 class _StubPipe:
@@ -42,6 +44,8 @@ def _make_iface(responses, *, ack=True):
     iface._divisor = 4
     iface._has_reset = True
     iface._ack = ack
+    iface._gdb_halted = True
+    iface._gdb_breakpts = [None] * _DBG_COMPARATORS
     return iface
 
 
@@ -114,3 +118,60 @@ class S12ProtocolTestCase(unittest.IsolatedAsyncioTestCase):
             [0x02, _HW.WRITE_BD_BYTE,
              0x02, (BDMPPR_addr >> 8) & 0xFF, 0x02, BDMPPR_addr & 0xFF,
              0x02, 0x88, 0x02, 0xFF, 0x07]))
+
+
+def _wb(reg, value):
+    """The exact ACK-mode WRITE_BYTE frame for a register write, as the stub pipe records it."""
+    word = (value << 8) | 0xFF if (reg & 1) == 0 else 0xFF00 | value
+    return bytes([0x02, _HW.WRITE_BYTE, 0x02, (reg >> 8) & 0xFF, 0x02, reg & 0xFF,
+                  0x02, (word >> 8) & 0xFF, 0x02, word & 0xFF, 0x07])
+
+
+class S12BreakpointTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_dbg_program_one_breakpoint(self):
+        iface = _make_iface([bytes([0x01])] * 14) # every DBG register write ACKs
+        iface._gdb_breakpts[0] = 0x2026
+        self.assertTrue(await iface._dbg_program())
+        sent = iface._pipe.sent
+        # Comparator A tagged with COMPE: DBGACTL (0x0028) = TAG|COMPE = 0x21.
+        self.assertIn(_wb(0x0028, 0x21), sent)
+        # Match address 0x02026 split across XAH/XAM/XAL (0x0029/0x002A/0x002B).
+        self.assertIn(_wb(0x0029, 0x00), sent)
+        self.assertIn(_wb(0x002A, 0x20), sent)
+        self.assertIn(_wb(0x002B, 0x26), sent)
+        # The module is armed last: DBGC1 (0x0020) = ARM|BDM|DBGBRK = 0x98.
+        self.assertEqual(sent[-1], _wb(0x0020, 0x98))
+
+    async def test_dbg_program_none_disabled(self):
+        iface = _make_iface([bytes([0x01])] * 12) # no arm write when nothing is enabled
+        self.assertFalse(await iface._dbg_program())
+        # With no breakpoints the module is left disarmed (last write clears DBGC1).
+        self.assertEqual(iface._pipe.sent[-1], _wb(0x0020, 0x00))
+
+    async def test_breakpoint_slot_allocation(self):
+        iface = _make_iface([]) # no I/O: these only mutate the breakpoint table
+        for address in (0x1000, 0x2000, 0x3000):
+            await iface.target_set_instr_breakpt(address, 0)
+        self.assertEqual(iface._gdb_breakpts, [0x1000, 0x2000, 0x3000])
+        # A fourth breakpoint has no free comparator.
+        with self.assertRaises(GDBRemoteError):
+            await iface.target_set_instr_breakpt(0x4000, 0)
+        # Setting an address already present is idempotent, not an error.
+        await iface.target_set_instr_breakpt(0x2000, 0)
+        await iface.target_clear_instr_breakpt(0x2000, 0)
+        self.assertEqual(iface._gdb_breakpts, [0x1000, None, 0x3000])
+        self.assertEqual(_DBG_COMPARATORS, 3)
+
+
+class S12GDBTargetTestCase(unittest.TestCase):
+    def test_target_description_parses(self):
+        import xml.etree.ElementTree as ET
+        iface = _make_iface([])
+        xml = iface.target_features()["target.xml"]
+        root = ET.fromstring(xml)
+        regs = {reg.get("name"): reg for reg in root.iter("reg")}
+        self.assertEqual(set(regs), {"d", "x", "y", "sp", "pc", "ccr"})
+        self.assertEqual(regs["pc"].get("generic"), "pc")
+        self.assertEqual(regs["sp"].get("generic"), "sp")
+        self.assertEqual(iface.target_word_size(), 2)
+        self.assertEqual(iface.target_endianness(), "big")

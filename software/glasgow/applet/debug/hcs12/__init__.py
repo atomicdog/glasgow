@@ -22,8 +22,10 @@ import argparse
 import enum as py_enum
 
 from glasgow.support import logging as glasgow_logging
+from glasgow.support.endpoint import ServerEndpoint
 from glasgow.abstract import AbstractAssembly, GlasgowPin
 from glasgow.applet import GlasgowAppletV2, GlasgowAppletError
+from glasgow.protocol.gdb_remote import GDBRemote, GDBRemoteError
 from glasgow.gateware.bdm import Command, BackgroundDebugComponent
 
 
@@ -35,6 +37,26 @@ __all__ = ["DebugS12Interface", "S12Error", "BDMStatus"]
 BDMSTS_addr = 0xFF01 # BDM status register
 BDMCCR_addr = 0xFF06 # BDM CCR holding register
 BDMPPR_addr = 0xFF08 # BDM program page index register
+
+# S12S DBG module registers (local register space); see MC9S12P128RMV1 §6.3. Used for hardware
+# (comparator) breakpoints. The three comparators A/B/C share the 0x0028..0x002B window, selected
+# by the COMRV field of DBGC1.
+DBGC1_addr   = 0x0020 # ARM (0x80), BDM (0x10), DBGBRK (0x08), COMRV[1:0]
+DBGSR_addr   = 0x0021 # TBF (0x80), SSF[2:0]
+DBGTCR_addr  = 0x0022 # trace control; 0 disables tracing so a match breaks immediately
+DBGSCR_addr  = 0x0027 # state control (DBGSCR1 when COMRV=00): 0 = any match to final state
+DBGACTL_addr = 0x0028 # comparator control (selected by COMRV): COMPE (0x01), TAG (0x20)
+DBGXAH_addr  = 0x0029 # comparator match address bits 17:16
+DBGXAM_addr  = 0x002A # comparator match address bits 15:8
+DBGXAL_addr  = 0x002B # comparator match address bits 7:0
+
+DBGC1_ARM     = 0x80
+DBGC1_BDM     = 0x10
+DBGC1_DBGBRK  = 0x08
+DBGACTL_TAG   = 0x20
+DBGACTL_COMPE = 0x01
+
+_DBG_COMPARATORS = 3 # comparators A, B, C -> up to three hardware instruction breakpoints
 
 # Completion delays used when the hardware handshake (ACK) is disabled, in target clock cycles.
 # The S12 reference quotes these in *bus* clocks (150 for a hardware access, 48/36 for firmware
@@ -119,7 +141,7 @@ class _FW(py_enum.IntEnum):
     TRACE1    = 0x10
 
 
-class DebugS12Interface:
+class DebugS12Interface(GDBRemote):
     def __init__(self, logger: logging.Logger, assembly: AbstractAssembly, *,
                  bkgd: GlasgowPin, reset: GlasgowPin | None = None):
         self._logger = logger
@@ -138,6 +160,10 @@ class DebugS12Interface:
         self._has_reset = reset is not None
         self._divisor = None
         self._ack = True # use the hardware handshake unless ack_disable() is called
+
+        # GDB server state; see the "GDB remote protocol" section below.
+        self._gdb_halted   = True
+        self._gdb_breakpts = [None] * _DBG_COMPARATORS # comparator slot -> match address
 
     def _log(self, message: str, *args):
         self._logger.log(self._level, "S12: " + message, *args)
@@ -487,6 +513,188 @@ class DebugS12Interface:
         await self.set_reset(False)
         await asyncio.sleep(0.01)
 
+    # === Hardware breakpoints (S12S DBG module) ===
+
+    async def _dbg_disarm(self):
+        """Clear the ARM bit so the comparator and control registers become writable again."""
+        await self.write_byte(DBGC1_addr, 0x00)
+
+    async def _dbg_program(self) -> bool:
+        """Load the configured breakpoints into the comparators and arm the module.
+
+        Each enabled comparator is set to tag the opcode at its match address; a tag hit takes the
+        single-state sequencer straight to its final state, which (with tracing disabled) raises a
+        breakpoint into BDM immediately. Returns whether any breakpoint is active. The module must
+        be disarmed before the comparator registers can be written, so this disarms first.
+        """
+        await self.write_byte(DBGC1_addr, 0x00)   # disarm; COMRV = 00
+        await self.write_byte(DBGTCR_addr, 0x00)  # tracing off -> break immediately on final state
+        await self.write_byte(DBGSCR_addr, 0x00)  # DBGSCR1: any match in State1 -> final state
+        any_enabled = False
+        for slot, address in enumerate(self._gdb_breakpts):
+            await self.write_byte(DBGC1_addr, slot) # COMRV selects this comparator's window
+            if address is None:
+                await self.write_byte(DBGACTL_addr, 0x00) # COMPE = 0: comparator disabled
+            else:
+                await self.write_byte(DBGXAH_addr, (address >> 16) & 0x03)
+                await self.write_byte(DBGXAM_addr, (address >> 8) & 0xFF)
+                await self.write_byte(DBGXAL_addr, address & 0xFF)
+                await self.write_byte(DBGACTL_addr, DBGACTL_COMPE | DBGACTL_TAG)
+                any_enabled = True
+        await self.write_byte(DBGC1_addr, 0x00)   # COMRV back to 00
+        if any_enabled:
+            await self.write_byte(DBGC1_addr, DBGC1_ARM | DBGC1_BDM | DBGC1_DBGBRK)
+        return any_enabled
+
+    # === GDB remote protocol ===
+    #
+    # The target description below is a best-effort CPU12 register map (D, X, Y, SP, PC, CCR). It
+    # has NOT been verified against a GDB that knows the m68hc12 architecture, because none was
+    # available when this was written; the single-arch system GDB cannot load m68hc12. At bring-up
+    # with gdb-multiarch, confirm the `g`-packet order and widths match what GDB expects, and in
+    # particular that reading `$pc`/`$sp` yields the values `status` reports.
+    #
+    # Breakpoints map onto the DBG module's three comparators, so this target offers three hardware
+    # instruction breakpoints and declines software breakpoints (which would mean rewriting flash).
+
+    _GDB_REGISTERS = [
+        # (name, size in bytes), in `g`-packet order.
+        ("d",   2),
+        ("x",   2),
+        ("y",   2),
+        ("sp",  2),
+        ("pc",  2),
+        ("ccr", 1),
+    ]
+
+    def gdb_log(self, level, message, *args):
+        self._logger.log(level, "GDB: " + message, *args)
+
+    def target_word_size(self) -> int:
+        return 2
+
+    def target_endianness(self) -> str:
+        return "big"
+
+    def target_triple(self) -> str:
+        return "m68hc12-unknown-none-elf"
+
+    def target_features(self) -> dict[str, bytes]:
+        return {
+            "target.xml": b"""
+                <?xml version="1.0"?>
+                <!DOCTYPE target SYSTEM "gdb-target.dtd">
+                <target version="1.0">
+                    <architecture>m68hc12</architecture>
+                    <feature name="org.gnu.gdb.m68hc12.core">
+                        <reg name="d" regnum="0" bitsize="16" type="int"/>
+                        <reg name="x" regnum="1" bitsize="16" type="data_ptr"/>
+                        <reg name="y" regnum="2" bitsize="16" type="data_ptr"/>
+                        <reg name="sp" regnum="3" bitsize="16" generic="sp" type="data_ptr"/>
+                        <reg name="pc" regnum="4" bitsize="16" generic="pc" type="code_ptr"/>
+                        <reg name="ccr" regnum="5" bitsize="8" generic="flags" type="int"/>
+                    </feature>
+                </target>
+            """.strip()
+        }
+
+    def target_running(self) -> bool:
+        return not self._gdb_halted
+
+    async def target_stop(self):
+        await self.enable_bdm()
+        status = await self.read_status()
+        if not status.bdmact:
+            raise S12Error(f"target did not halt on request (status {status})")
+        await self._dbg_disarm()
+        self._gdb_halted = True
+
+    async def target_continue(self):
+        # The caller expects this to return only once the target has stopped again, and cancels it
+        # if the debugger interrupts first. There is nothing to wait on but the BDM status, so this
+        # polls; 10 ms is well below human reaction time and costs one USB round trip.
+        await self._dbg_program()
+        await self.go()
+        self._gdb_halted = False
+        while True:
+            await asyncio.sleep(0.01)
+            if (await self.read_status()).bdmact:
+                await self._dbg_disarm()
+                self._gdb_halted = True
+                return
+
+    async def target_single_step(self):
+        await self._dbg_disarm()
+        await self.step()
+
+    async def target_detach(self):
+        for slot in range(_DBG_COMPARATORS):
+            self._gdb_breakpts[slot] = None
+        await self._dbg_disarm()
+        if self._gdb_halted:
+            await self.go()
+            self._gdb_halted = False
+
+    async def _gdb_read_registers(self) -> dict[str, int]:
+        return {
+            "d":   await self.read_d(),
+            "x":   await self.read_x(),
+            "y":   await self.read_y(),
+            "sp":  await self.read_sp(),
+            "pc":  await self.read_pc(),
+            "ccr": await self.read_ccr(),
+        }
+
+    async def target_get_registers(self) -> list[int]:
+        values = await self._gdb_read_registers()
+        return [values[name] for name, _size in self._GDB_REGISTERS]
+
+    async def target_set_registers(self, values: list[int]):
+        for number, value in enumerate(values):
+            await self.target_set_register(number, value)
+
+    async def target_get_register(self, number: int) -> int:
+        name, _size = self._GDB_REGISTERS[number]
+        return (await self._gdb_read_registers())[name]
+
+    async def target_set_register(self, number: int, value: int):
+        name, _size = self._GDB_REGISTERS[number]
+        setters = {
+            "d": self.write_d, "x": self.write_x, "y": self.write_y,
+            "sp": self.write_sp, "pc": self.write_pc, "ccr": self.write_ccr,
+        }
+        await setters[name](value)
+
+    async def target_read_memory(self, address: int, length: int) -> bytes:
+        return await self.read(address, length)
+
+    async def target_write_memory(self, address: int, data: bytes):
+        # A debugger writing memory means a variable or scratch buffer, so this lands RAM writes;
+        # it is deliberately not routed through any flash path, which would have to erase a page.
+        await self.write(address, data)
+
+    async def target_set_instr_breakpt(self, address: int, kind: int):
+        if address in self._gdb_breakpts:
+            return
+        try:
+            slot = self._gdb_breakpts.index(None)
+        except ValueError:
+            raise GDBRemoteError(
+                f"the DBG module has {_DBG_COMPARATORS} comparators, all already in use")
+        self._gdb_breakpts[slot] = address
+
+    async def target_clear_instr_breakpt(self, address: int, kind: int):
+        if address in self._gdb_breakpts:
+            self._gdb_breakpts[self._gdb_breakpts.index(address)] = None
+
+    async def target_set_software_breakpt(self, address: int, kind: int):
+        # Software breakpoints would mean rewriting flash; decline so GDB falls back to the DBG
+        # comparators via the hardware-breakpoint packets.
+        raise NotImplementedError
+
+    async def target_clear_software_breakpt(self, address: int, kind: int):
+        raise NotImplementedError
+
 
 class DebugS12Applet(GlasgowAppletV2):
     logger = logging.getLogger(__name__)
@@ -593,6 +801,11 @@ class DebugS12Applet(GlasgowAppletV2):
             "data", metavar="DATA", type=lambda value: bytes.fromhex(value),
             help="hexadecimal data to write")
 
+        p_gdb = p_operation.add_parser(
+            "gdb", help="start a GDB remote protocol server (hardware breakpoints via the DBG "
+                        "module; use gdb-multiarch set to m68hc12)")
+        ServerEndpoint.add_argument(p_gdb, "gdb_endpoint", default="tcp::1234")
+
     @staticmethod
     def _format_registers(registers: dict[str, int]) -> str:
         return ("PC={PC:04X} D={D:04X} X={X:04X} Y={Y:04X} SP={SP:04X} CCR={CCR:02X}"
@@ -644,6 +857,14 @@ class DebugS12Applet(GlasgowAppletV2):
             case "write":
                 await iface.write(args.address, args.data)
                 self.logger.info("wrote %d byte(s) at %#06x", len(args.data), args.address)
+
+            case "gdb":
+                # Halt first so the debugger attaches to a stopped target it can inspect.
+                await iface.enable_bdm()
+                await iface._dbg_disarm()
+                endpoint = await ServerEndpoint("GDB socket", self.logger, args.gdb_endpoint)
+                while True:
+                    await iface.gdb_run(endpoint)
 
     @classmethod
     def tests(cls):
