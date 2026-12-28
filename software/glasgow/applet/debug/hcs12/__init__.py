@@ -1,0 +1,651 @@
+# Ref: MC9S12P128 Reference Manual, Rev. 1.13 (MC9S12P128RMV1)
+# Document Number: MC9S12P128RMV1
+#   Chapter 5  Background Debug Module (S12SBDMV1)
+#   Chapter 6  S12S Debug Module (S12SDBGV2)   -- hardware breakpoints/trace, not yet used
+#   Chapter 13 128 KByte Flash Module (S12FTMRC128K1V1) -- program/erase, not yet implemented
+#
+# The S12SBDM is a single-wire background-debug interface on the BKGD pin, electrically the same
+# as the HCS08 BDC, so the physical layer is shared (glasgow.gateware.bdm). The command set above
+# that wire is different: every memory access transfers 16 bits (the valid byte of a byte access
+# sits in the high half for an even address and the low half for an odd one), there are no status-
+# returning command variants, and completion is signalled either by fixed bus-clock delays or by
+# the target's hardware-handshake ACK pulse. This applet uses the ACK pulse by default.
+#
+# CPU registers are D (A:B), X, Y, SP, PC and CCR; CPU12 is big-endian. The part is 256 KB global
+# behind a 16-bit CPU local map; the BDM program page register (BDMPPR) redirects hardware
+# accesses in the 0x8000..0xBFFF window to any 16 KB global page, which is how full flash is read.
+
+import struct
+import asyncio
+import logging
+import argparse
+import enum as py_enum
+
+from glasgow.support import logging as glasgow_logging
+from glasgow.abstract import AbstractAssembly, GlasgowPin
+from glasgow.applet import GlasgowAppletV2, GlasgowAppletError
+from glasgow.gateware.bdm import Command, BackgroundDebugComponent
+
+
+__all__ = ["DebugS12Interface", "S12Error", "BDMStatus"]
+
+
+# BDM registers, reached with the READ_BD/WRITE_BD hardware commands using their 16-bit local
+# address (the BDM resources are mapped into the top of the local map for the access cycle).
+BDMSTS_addr = 0xFF01 # BDM status register
+BDMCCR_addr = 0xFF06 # BDM CCR holding register
+BDMPPR_addr = 0xFF08 # BDM program page index register
+
+# Completion delays used when the hardware handshake (ACK) is disabled, in target clock cycles.
+# The S12 reference quotes these in *bus* clocks (150 for a hardware access, 48/36 for firmware
+# read/write, 76 for GO/TRACE1); the bus clock is a few times the BDM clock, so counting a
+# generous number of BDM cycles covers them without needing to know the bus frequency.
+_DELAY_HW       = 512
+_DELAY_FW_READ  = 128
+_DELAY_FW_WRITE = 96
+_DELAY_RUN      = 128
+
+
+class S12Error(GlasgowAppletError):
+    pass
+
+
+class BDMStatus(int):
+    """Contents of the S12SBDM status register (BDMSTS); see MC9S12P128RMV1 §5.3.2.1."""
+
+    ENBDM  = 0x80
+    BDMACT = 0x40
+    SDV    = 0x10
+    TRACE  = 0x08
+    UNSEC  = 0x02
+
+    @property
+    def enbdm(self) -> bool:
+        return bool(self & self.ENBDM)
+
+    @property
+    def bdmact(self) -> bool:
+        return bool(self & self.BDMACT)
+
+    @property
+    def sdv(self) -> bool:
+        return bool(self & self.SDV)
+
+    @property
+    def trace(self) -> bool:
+        return bool(self & self.TRACE)
+
+    @property
+    def unsec(self) -> bool:
+        return bool(self & self.UNSEC)
+
+    def __str__(self):
+        flags = [name for name in ("ENBDM", "BDMACT", "SDV", "TRACE", "UNSEC")
+                 if self & getattr(self, name)]
+        return f"{int(self):#04x} [{' '.join(flags) or '-'}]"
+
+
+class _HW(py_enum.IntEnum):
+    """S12SBDM hardware command opcodes; see MC9S12P128RMV1 Table 5-4."""
+
+    BACKGROUND    = 0x90
+    ACK_ENABLE    = 0xD5
+    ACK_DISABLE   = 0xD6
+    READ_BD_BYTE  = 0xE4
+    READ_BYTE     = 0xE0
+    READ_WORD     = 0xE8
+    WRITE_BD_BYTE = 0xC4
+    WRITE_BYTE    = 0xC0
+    WRITE_WORD    = 0xC8
+
+
+class _FW(py_enum.IntEnum):
+    """S12SBDM standard firmware command opcodes; see MC9S12P128RMV1 Table 5-5."""
+
+    READ_NEXT = 0x62
+    READ_PC   = 0x63
+    READ_D    = 0x64
+    READ_X    = 0x65
+    READ_Y    = 0x66
+    READ_SP   = 0x67
+    WRITE_NEXT = 0x42
+    WRITE_PC   = 0x43
+    WRITE_D    = 0x44
+    WRITE_X    = 0x45
+    WRITE_Y    = 0x46
+    WRITE_SP   = 0x47
+    GO        = 0x08
+    GO_UNTIL  = 0x0C
+    TRACE1    = 0x10
+
+
+class DebugS12Interface:
+    def __init__(self, logger: logging.Logger, assembly: AbstractAssembly, *,
+                 bkgd: GlasgowPin, reset: GlasgowPin | None = None):
+        self._logger = logger
+        self._level  = logging.DEBUG if self._logger.name == __name__ else glasgow_logging.TRACE
+
+        # BKGD has an on-chip pullup on the target, but holding it high here too keeps the line
+        # defined when no target is attached.
+        assembly.use_pulls({bkgd: "high"})
+        if reset is not None:
+            assembly.use_pulls({reset: "high"})
+        ports = assembly.add_port_group(bkgd=bkgd, reset=reset)
+        component = assembly.add_submodule(
+            BackgroundDebugComponent(ports, sys_clk_period=assembly.sys_clk_period))
+        self._pipe = assembly.add_inout_pipe(component.o_stream, component.i_stream)
+        self._sys_clk_period = assembly.sys_clk_period
+        self._has_reset = reset is not None
+        self._divisor = None
+        self._ack = True # use the hardware handshake unless ack_disable() is called
+
+    def _log(self, message: str, *args):
+        self._logger.log(self._level, "S12: " + message, *args)
+
+    @property
+    def bdc_clock_period(self) -> float | None:
+        """Period of the target BDM clock, in seconds, or :py:`None` if :meth:`sync` has not run."""
+        if self._divisor is None:
+            return None
+        return self._divisor * self._sys_clk_period
+
+    # === Link layer ===
+
+    async def _exec(self, seq: bytes, recv_len: int) -> bytes:
+        await self._pipe.send(seq)
+        await self._pipe.flush()
+        if recv_len == 0:
+            return b""
+        return bytes(await self._pipe.recv(recv_len))
+
+    def _wait(self, cycles: int) -> tuple[bytes, int]:
+        """Encode the per-command completion wait, returning its ops and response-byte count."""
+        if self._ack:
+            return bytes([Command.AwaitAck.value]), 1
+        return struct.pack("<BH", Command.Delay.value, cycles), 0
+
+    def _check_ack(self, byte: int):
+        if not byte:
+            raise S12Error("no ACK pulse from target within the timeout; the command may not have "
+                           "completed (try --no-ack to use fixed delays instead)")
+
+    async def sync(self) -> float:
+        """Determine the target BDM communication speed.
+
+        Drives the SYNC request and measures the target's 128-cycle response pulse, then configures
+        the gateware bit timing to match. Returns the recovered BDM clock frequency, in Hz.
+        """
+        count, = struct.unpack("<H", await self._exec(bytes([Command.Sync.value]), 2))
+        if count == 0:
+            raise S12Error("no SYNC response from target; check BKGD wiring and target power")
+        if count == 0xFFFF:
+            raise S12Error("SYNC response too long to measure; target clock is implausibly slow")
+        divisor = max(1, round(count / 128))
+        self._divisor = divisor
+        await self._exec(struct.pack("<BH", Command.SetDivisor.value, divisor), 0)
+        frequency = 1.0 / (divisor * self._sys_clk_period)
+        self._log(f"sync count={count} divisor={divisor} freq={frequency/1e6:.3f}MHz")
+        return frequency
+
+    def _require_sync(self):
+        if self._divisor is None:
+            raise S12Error("BDM bit timing is not configured; call sync() first")
+
+    async def ack_enable(self):
+        """Enable the hardware handshake protocol, so completion is signalled by an ACK pulse."""
+        # Issue the command itself with a fixed delay, since ACK is not yet known to be on.
+        self._ack = False
+        await self._exec(bytes([Command.Transmit.value, _HW.ACK_ENABLE]) +
+                         struct.pack("<BH", Command.Delay.value, _DELAY_RUN), 0)
+        self._ack = True
+        self._log("ACK handshake enabled")
+
+    async def ack_disable(self):
+        """Disable the hardware handshake protocol and use fixed delays instead."""
+        await self._exec(bytes([Command.Transmit.value, _HW.ACK_DISABLE]) +
+                         struct.pack("<BH", Command.Delay.value, _DELAY_RUN), 0)
+        self._ack = False
+        self._log("ACK handshake disabled")
+
+    # === Hardware commands (memory and BDM registers) ===
+
+    async def _hw_read(self, opcode: int, address: int) -> int:
+        """Issue a 16-bit hardware read and return the word."""
+        self._require_sync()
+        seq = bytes([Command.Transmit.value, opcode,
+                     Command.Transmit.value, (address >> 8) & 0xFF,
+                     Command.Transmit.value, address & 0xFF])
+        wait, ackn = self._wait(_DELAY_HW)
+        seq += wait + bytes([Command.Receive.value, Command.Receive.value])
+        data = await self._exec(seq, ackn + 2)
+        if ackn:
+            self._check_ack(data[0])
+            data = data[1:]
+        return (data[0] << 8) | data[1]
+
+    async def _hw_write(self, opcode: int, address: int, word: int):
+        """Issue a 16-bit hardware write."""
+        self._require_sync()
+        seq = bytes([Command.Transmit.value, opcode,
+                     Command.Transmit.value, (address >> 8) & 0xFF,
+                     Command.Transmit.value, address & 0xFF,
+                     Command.Transmit.value, (word >> 8) & 0xFF,
+                     Command.Transmit.value, word & 0xFF])
+        wait, ackn = self._wait(_DELAY_HW)
+        seq += wait
+        data = await self._exec(seq, ackn)
+        if ackn:
+            self._check_ack(data[0])
+
+    @staticmethod
+    def _byte_of_word(address: int, word: int) -> int:
+        # An even address presents its byte in the high half, an odd address in the low half.
+        return (word >> 8) & 0xFF if (address & 1) == 0 else word & 0xFF
+
+    @staticmethod
+    def _word_for_byte(address: int, value: int) -> int:
+        # Place the byte in the half the address selects; the other half is a don't-care.
+        return (value << 8) | 0xFF if (address & 1) == 0 else 0xFF00 | value
+
+    async def read_byte(self, address: int) -> int:
+        word = await self._hw_read(_HW.READ_BYTE, address)
+        value = self._byte_of_word(address, word)
+        self._log(f"read {address:#06x}={value:#04x}")
+        return value
+
+    async def write_byte(self, address: int, value: int):
+        assert value in range(0x100)
+        self._log(f"write {address:#06x}={value:#04x}")
+        await self._hw_write(_HW.WRITE_BYTE, address, self._word_for_byte(address, value))
+
+    async def read(self, address: int, length: int) -> bytes:
+        """Read ``length`` bytes of target memory starting at a 16-bit local ``address``."""
+        self._log(f"read {address:#06x} length={length}")
+        out = bytearray()
+        addr, remaining = address, length
+        if (addr & 1) and remaining:
+            out.append(await self.read_byte(addr))
+            addr += 1
+            remaining -= 1
+        while remaining >= 2:
+            word = await self._hw_read(_HW.READ_WORD, addr)
+            out += bytes([(word >> 8) & 0xFF, word & 0xFF])
+            addr += 2
+            remaining -= 2
+        if remaining:
+            out.append(await self.read_byte(addr))
+        return bytes(out)
+
+    async def write(self, address: int, data: bytes):
+        """Write ``data`` to target memory (RAM or registers) starting at ``address``."""
+        self._log(f"write {address:#06x} length={len(data)}")
+        addr, offset = address, 0
+        if (addr & 1) and offset < len(data):
+            await self.write_byte(addr, data[offset])
+            addr += 1
+            offset += 1
+        while len(data) - offset >= 2:
+            await self._hw_write(_HW.WRITE_WORD, addr, (data[offset] << 8) | data[offset + 1])
+            addr += 2
+            offset += 2
+        if offset < len(data):
+            await self.write_byte(addr, data[offset])
+
+    async def read_bd_byte(self, address: int) -> int:
+        word = await self._hw_read(_HW.READ_BD_BYTE, address)
+        return self._byte_of_word(address, word)
+
+    async def write_bd_byte(self, address: int, value: int):
+        await self._hw_write(_HW.WRITE_BD_BYTE, address, self._word_for_byte(address, value))
+
+    # === Global (paged) memory ===
+
+    async def read_global(self, global_address: int, length: int) -> bytes:
+        """Read ``length`` bytes of the 18-bit global map using the BDM program page register.
+
+        Redirects the 0x8000..0xBFFF hardware-access window to each 16 KB global page in turn, so
+        the full 256 KB space (all flash pages) is reachable without disturbing the target's own
+        PPAGE. The previous BDMPPR value is restored afterwards.
+        """
+        self._log(f"read global {global_address:#08x} length={length}")
+        out = bytearray()
+        addr, remaining = global_address, length
+        saved = await self.read_bd_byte(BDMPPR_addr)
+        try:
+            while remaining:
+                page = (addr >> 14) & 0x0F
+                offset = addr & 0x3FFF
+                chunk = min(remaining, 0x4000 - offset)
+                await self.write_bd_byte(BDMPPR_addr, 0x80 | page) # BPAE | page
+                out += await self.read(0x8000 + offset, chunk)
+                addr += chunk
+                remaining -= chunk
+        finally:
+            await self.write_bd_byte(BDMPPR_addr, saved)
+        return bytes(out)
+
+    # === BDM status and activation ===
+
+    async def read_status(self) -> BDMStatus:
+        status = BDMStatus(await self.read_bd_byte(BDMSTS_addr))
+        self._log(f"read status={status}")
+        return status
+
+    async def write_status(self, value: int):
+        self._log(f"write status={BDMStatus(value)}")
+        await self.write_bd_byte(BDMSTS_addr, value)
+
+    async def background(self):
+        """Request entry into active background mode (halt). Requires ENBDM set."""
+        self._log("background")
+        wait, ackn = self._wait(_DELAY_RUN)
+        data = await self._exec(bytes([Command.Transmit.value, _HW.BACKGROUND]) + wait, ackn)
+        if ackn:
+            self._check_ack(data[0])
+
+    async def enable_bdm(self):
+        """Enable active background mode and halt the target."""
+        status = await self.read_status()
+        if not status.enbdm:
+            await self.write_status(status | BDMStatus.ENBDM)
+        if not (await self.read_status()).bdmact:
+            await self.background()
+
+    async def _require_active(self):
+        if not (await self.read_status()).bdmact:
+            raise S12Error("target is not in active background mode; use `halt` first")
+
+    # === Firmware commands (CPU registers and run control) ===
+
+    async def _fw_read(self, opcode: int) -> int:
+        seq = bytes([Command.Transmit.value, opcode])
+        wait, ackn = self._wait(_DELAY_FW_READ)
+        seq += wait + bytes([Command.Receive.value, Command.Receive.value])
+        data = await self._exec(seq, ackn + 2)
+        if ackn:
+            self._check_ack(data[0])
+            data = data[1:]
+        return (data[0] << 8) | data[1]
+
+    async def _fw_write(self, opcode: int, word: int):
+        seq = bytes([Command.Transmit.value, opcode,
+                     Command.Transmit.value, (word >> 8) & 0xFF,
+                     Command.Transmit.value, word & 0xFF])
+        wait, ackn = self._wait(_DELAY_FW_WRITE)
+        seq += wait
+        data = await self._exec(seq, ackn)
+        if ackn:
+            self._check_ack(data[0])
+
+    async def read_pc(self) -> int:
+        return await self._fw_read(_FW.READ_PC)
+
+    async def read_d(self) -> int:
+        return await self._fw_read(_FW.READ_D)
+
+    async def read_x(self) -> int:
+        return await self._fw_read(_FW.READ_X)
+
+    async def read_y(self) -> int:
+        return await self._fw_read(_FW.READ_Y)
+
+    async def read_sp(self) -> int:
+        return await self._fw_read(_FW.READ_SP)
+
+    async def write_pc(self, value: int):
+        await self._fw_write(_FW.WRITE_PC, value)
+
+    async def write_d(self, value: int):
+        await self._fw_write(_FW.WRITE_D, value)
+
+    async def write_x(self, value: int):
+        await self._fw_write(_FW.WRITE_X, value)
+
+    async def write_y(self, value: int):
+        await self._fw_write(_FW.WRITE_Y, value)
+
+    async def write_sp(self, value: int):
+        await self._fw_write(_FW.WRITE_SP, value)
+
+    async def read_ccr(self) -> int:
+        # CCR has no firmware opcode; it lives in the BDMCCR holding register.
+        return await self.read_bd_byte(BDMCCR_addr)
+
+    async def write_ccr(self, value: int):
+        await self.write_bd_byte(BDMCCR_addr, value)
+
+    async def read_registers(self) -> dict[str, int]:
+        """Read all CPU registers. Requires active background mode."""
+        await self._require_active()
+        return {
+            "PC":  await self.read_pc(),
+            "D":   await self.read_d(),
+            "X":   await self.read_x(),
+            "Y":   await self.read_y(),
+            "SP":  await self.read_sp(),
+            "CCR": await self.read_ccr(),
+        }
+
+    async def go(self):
+        """Resume execution of the user program."""
+        await self._require_active()
+        self._log("go")
+        wait, ackn = self._wait(_DELAY_RUN)
+        data = await self._exec(bytes([Command.Transmit.value, _FW.GO]) + wait, ackn)
+        if ackn:
+            self._check_ack(data[0])
+
+    async def step(self) -> dict[str, int]:
+        """Execute one instruction and return the CPU registers at the resulting PC."""
+        await self._require_active()
+        self._log("trace1")
+        wait, ackn = self._wait(_DELAY_RUN)
+        data = await self._exec(bytes([Command.Transmit.value, _FW.TRACE1]) + wait, ackn)
+        if ackn:
+            self._check_ack(data[0])
+        return await self.read_registers()
+
+    # === Target control ===
+
+    async def set_reset(self, asserted: bool):
+        """Drive the target RESET pin low, or release it."""
+        if not self._has_reset:
+            raise S12Error("no RESET pin was assigned; pass --reset to use target reset")
+        await self._exec(bytes([Command.SetReset.value, 0 if asserted else 1]), 0)
+
+    async def set_bkgd(self, level: int | None):
+        """Hold BKGD at ``level`` (0 or 1), or release it if ``level`` is :py:`None`."""
+        await self._exec(bytes([Command.SetBkgd.value, 2 if level is None else level]), 0)
+
+    async def reset_into_bdm(self):
+        """Reset the target into active background mode.
+
+        Holds BKGD low across the rising edge of RESET, which selects special single-chip mode, in
+        which background debug is enabled and active out of reset. This is the way to gain control
+        of a target whose flash is blank or whose program does not enable the BDM.
+        """
+        if not self._has_reset:
+            raise S12Error("no RESET pin was assigned; pass --reset to use target reset")
+        self._log("reset into BDM")
+        await self.set_bkgd(0)
+        await self.set_reset(True)
+        await asyncio.sleep(0.01)
+        await self.set_reset(False)
+        await asyncio.sleep(0.01)
+        await self.set_bkgd(None)
+        await asyncio.sleep(0.001)
+        await self.sync()
+
+    async def reset_into_user(self):
+        """Reset the target into the normal user program."""
+        if not self._has_reset:
+            raise S12Error("no RESET pin was assigned; pass --reset to use target reset")
+        self._log("reset into user mode")
+        await self.set_bkgd(None)
+        await self.set_reset(True)
+        await asyncio.sleep(0.01)
+        await self.set_reset(False)
+        await asyncio.sleep(0.01)
+
+
+class DebugS12Applet(GlasgowAppletV2):
+    logger = logging.getLogger(__name__)
+    help = "debug NXP S12 (CPU12) MCUs via S12SBDM"
+    description = """
+    Debug S12/S12P (CPU12) microcontrollers through the single-wire background debug mode (BDM)
+    interface on the BKGD pin.
+
+    The BDM has no clock line; bit timing is referenced to the target's own BDM clock (the VCO
+    clock divided by 8). The applet recovers that clock automatically with a SYNC request at
+    startup, so no frequency needs to be specified.
+
+    Connect BKGD to pin 1 of the standard 6-pin BDM header and ground to pin 2. Connecting RESET
+    (pin 4) is optional but required to halt a target whose flash is blank or whose program does
+    not enable the BDM, since that needs BKGD held low across the rising edge of RESET to enter
+    special single-chip mode.
+
+    This applet covers run control (halt, resume, single step), CPU register access, and memory
+    read/write, including full 256 KB global-map reads through the BDM program page register.
+    Hardware breakpoints (the S12S DBG module) and flash programming are not yet implemented.
+
+    Verified against the MC9S12P128 (S12SBDMV1). Other S12 derivatives with the same BDM block are
+    expected to work; S12X/XGATE parts are not covered.
+    """
+    # BKGD is a pseudo-open-drain signal; the revA/B level shifters interfere with it.
+    required_revision = "C0"
+    s12_iface: DebugS12Interface
+
+    @classmethod
+    def add_build_arguments(cls, parser, access):
+        access.add_voltage_argument(parser)
+        access.add_pins_argument(parser, "bkgd", required=True, default=True)
+        access.add_pins_argument(parser, "reset")
+
+    def build(self, args):
+        with self.assembly.add_applet(self):
+            self.assembly.use_voltage(args.voltage)
+            self.s12_iface = DebugS12Interface(self.logger, self.assembly,
+                bkgd=args.bkgd, reset=args.reset)
+
+    @classmethod
+    def add_setup_arguments(cls, parser):
+        parser.add_argument(
+            "--reset-into-bdm", default=False, action="store_true",
+            help="reset the target into active background mode on startup (requires --reset)")
+        parser.add_argument(
+            "--no-ack", default=False, action="store_true",
+            help="use fixed delays instead of the hardware-handshake ACK pulse")
+
+    async def setup(self, args):
+        if args.reset_into_bdm:
+            await self.s12_iface.reset_into_bdm()
+        else:
+            await self.s12_iface.sync()
+        if args.no_ack:
+            await self.s12_iface.ack_disable()
+        else:
+            await self.s12_iface.ack_enable()
+
+    @classmethod
+    def add_run_arguments(cls, parser):
+        def address(value):
+            return int(value, 0)
+        def length(value):
+            return int(value, 0)
+        def count(value):
+            if (result := int(value, 0)) < 1:
+                raise argparse.ArgumentTypeError(f"{value} is not a positive integer")
+            return result
+
+        p_operation = parser.add_subparsers(dest="operation", metavar="OPERATION", required=True)
+
+        p_operation.add_parser(
+            "status", help="report BDM status and, if halted, CPU registers")
+        p_operation.add_parser(
+            "halt", help="enable BDM and halt the target")
+        p_operation.add_parser(
+            "run", help="resume execution of the user program")
+
+        p_step = p_operation.add_parser(
+            "step", help="execute one instruction at a time, reporting registers after each")
+        p_step.add_argument(
+            "count", metavar="COUNT", type=count, nargs="?", default=1,
+            help="number of instructions to execute (default: %(default)s)")
+
+        p_read = p_operation.add_parser(
+            "read", help="read target memory (address >= 0x10000 is read from the global map)")
+        p_read.add_argument(
+            "address", metavar="ADDRESS", type=address,
+            help="starting address (16-bit local, or 18-bit global if >= 0x10000)")
+        p_read.add_argument(
+            "length", metavar="LENGTH", type=length,
+            help="number of bytes to read")
+        p_read.add_argument(
+            "-f", "--file", metavar="FILE", type=argparse.FileType("wb"),
+            help="write data to FILE instead of displaying it")
+
+        p_write = p_operation.add_parser(
+            "write", help="write target memory (RAM and registers only)")
+        p_write.add_argument(
+            "address", metavar="ADDRESS", type=address,
+            help="starting address (16-bit local)")
+        p_write.add_argument(
+            "data", metavar="DATA", type=lambda value: bytes.fromhex(value),
+            help="hexadecimal data to write")
+
+    @staticmethod
+    def _format_registers(registers: dict[str, int]) -> str:
+        return ("PC={PC:04X} D={D:04X} X={X:04X} Y={Y:04X} SP={SP:04X} CCR={CCR:02X}"
+                .format(**registers))
+
+    async def run(self, args):
+        iface = self.s12_iface
+
+        match args.operation:
+            case "status":
+                status = await iface.read_status()
+                self.logger.info("BDM status: %s", status)
+                self.logger.info("BDM clock: %.3f MHz", 1e-6 / iface.bdc_clock_period)
+                if status.bdmact:
+                    self.logger.info("%s", self._format_registers(await iface.read_registers()))
+                else:
+                    self.logger.info("target is running; use `halt` to stop it")
+
+            case "halt":
+                await iface.enable_bdm()
+                self.logger.info("halted at %s",
+                                 self._format_registers(await iface.read_registers()))
+
+            case "run":
+                await iface.go()
+                self.logger.info("target resumed")
+
+            case "step":
+                if not (await iface.read_status()).bdmact:
+                    raise S12Error("target is running; use `halt` to stop it before stepping")
+                for _ in range(args.count):
+                    registers = await iface.step()
+                    self.logger.info("stepped to %s", self._format_registers(registers))
+
+            case "read":
+                if args.address >= 0x10000 or args.address + args.length > 0x10000:
+                    data = await iface.read_global(args.address, args.length)
+                else:
+                    data = await iface.read(args.address, args.length)
+                if args.file:
+                    args.file.write(data)
+                else:
+                    for offset in range(0, len(data), 16):
+                        row = data[offset:offset + 16]
+                        hexed = " ".join(f"{byte:02x}" for byte in row)
+                        ascii_ = "".join(chr(b) if 0x20 <= b < 0x7F else "." for b in row)
+                        print(f"{args.address + offset:06x}  {hexed:<47}  {ascii_}")
+
+            case "write":
+                await iface.write(args.address, args.data)
+                self.logger.info("wrote %d byte(s) at %#06x", len(args.data), args.address)
+
+    @classmethod
+    def tests(cls):
+        from . import test
+        return test.DebugS12AppletTestCase
