@@ -194,6 +194,25 @@ class S12TraceDecodeTestCase(unittest.TestCase):
         lines = [(0b01 << 18) | 0x05, (0b00 << 18) | 0x02040, (0b01 << 18) | 0x01]
         self.assertEqual(decode_pure_pc(lines, tbf=True), [0x02040, 0x02041])
 
+    def test_pure_pc_silicon_capture(self):
+        # Raw lines captured on an MC9S12P128 running a four-instruction RAM loop
+        # (NOP NOP NOP BRA $) at 0x3F00 in Compressed Pure PC mode. The decode must
+        # reconstruct the continuous 0x3F00..0x3F03 execution stream.
+        lines = [0x03f00, 0xc3081, 0xc2040, 0xc1003, 0xc00c2]
+        self.assertEqual(decode_pure_pc(lines),
+                         [0x3f00, 0x3f01, 0x3f02, 0x3f03] * 3 + [0x3f00])
+
+    def test_change_of_flow_silicon_capture(self):
+        # Raw lines captured on an MC9S12P128 running a RAM loop (LDX #$3F06;
+        # JMP 0,X; BNE) at 0x3F00 in Normal mode. The indexed JMP stores a
+        # destination (CSD set) and the taken BNE stores a source (CSD clear),
+        # both at 0x3F06; the two must alternate with no spurious vector entries.
+        lines = [0x83f06, 0x03f06, 0x83f06, 0x03f06]
+        entries = decode_change_of_flow(lines)
+        self.assertEqual([e["pc"] for e in entries], [0x3f06] * 4)
+        self.assertEqual([e["csd"] for e in entries], [True, False, True, False])
+        self.assertTrue(all(not e["cva"] for e in entries))
+
 
 class S12TraceReadTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_trace_read_raw_framing(self):

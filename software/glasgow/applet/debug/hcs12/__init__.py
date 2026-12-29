@@ -952,8 +952,7 @@ class DebugS12Applet(GlasgowAppletV2):
         ServerEndpoint.add_argument(p_gdb, "gdb_endpoint", default="tcp::1234")
 
         p_trace = p_operation.add_parser(
-            "trace", help="capture an execution trace with the DBG module (experimental; decode "
-                          "not yet verified on hardware)")
+            "trace", help="capture an execution trace with the DBG module")
         p_trace.add_argument(
             "--mode", choices=["normal", "loop1", "pure-pc"], default="normal",
             help="normal/loop1 record change-of-flow addresses; pure-pc records every PC "
@@ -1030,8 +1029,6 @@ class DebugS12Applet(GlasgowAppletV2):
             case "trace":
                 if not (await iface.read_status()).bdmact:
                     raise S12Error("target is running; use `halt` to stop it before tracing")
-                self.logger.warning("DBG trace capture is experimental and not yet verified "
-                                    "against silicon")
                 mode = {"normal": TraceMode.NORMAL, "loop1": TraceMode.LOOP1,
                         "pure-pc": TraceMode.PURE_PC}[args.mode]
                 await iface.trace_start(mode, until=args.until)
