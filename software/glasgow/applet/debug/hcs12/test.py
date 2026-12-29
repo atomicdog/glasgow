@@ -7,7 +7,7 @@ from glasgow.protocol.gdb_remote import GDBRemoteError
 
 from . import (DebugS12Applet, DebugS12Interface, S12Error, _HW, _FW,
                BDMPPR_addr, _DELAY_HW, _DBG_COMPARATORS, TraceMode,
-               decode_change_of_flow, decode_pure_pc)
+               decode_change_of_flow, decode_pure_pc, local_to_global)
 
 
 class _StubPipe:
@@ -137,8 +137,9 @@ class S12BreakpointTestCase(unittest.IsolatedAsyncioTestCase):
         sent = iface._pipe.sent
         # Comparator A tagged with COMPE: DBGACTL (0x0028) = TAG|COMPE = 0x21.
         self.assertIn(_wb(0x0028, 0x21), sent)
-        # Match address 0x02026 split across XAH/XAM/XAL (0x0029/0x002A/0x002B).
-        self.assertIn(_wb(0x0029, 0x00), sent)
+        # Local 0x2026 is unpaged P-flash, global 0x3_2026, split across XAH/XAM/XAL
+        # (0x0029/0x002A/0x002B).
+        self.assertIn(_wb(0x0029, 0x03), sent)
         self.assertIn(_wb(0x002A, 0x20), sent)
         self.assertIn(_wb(0x002B, 0x26), sent)
         # The module is armed last: DBGC1 (0x0020) = ARM|BDM|DBGBRK = 0x98.
@@ -199,6 +200,25 @@ class S12ResetVectorTestCase(unittest.IsolatedAsyncioTestCase):
         await iface.reset_into_bdm()
         self.assertEqual(written, [])  # blank flash: no application to enter, PC stays parked
         self.assertNotIn(("pc", 0xFFFF), order)
+
+
+class S12AddressMapTestCase(unittest.TestCase):
+    # MC9S12P128RMV1 Table 1-3 / Figure 1-2, for the 6 KB-RAM parts.
+    def test_local_to_global(self):
+        self.assertEqual(local_to_global(0x0020), 0x00020)   # registers
+        self.assertEqual(local_to_global(0x0400), 0x04400)   # D-flash
+        self.assertEqual(local_to_global(0x13FF), 0x053FF)
+        self.assertEqual(local_to_global(0x1400), 0x31400)   # unpaged P-flash below RAM
+        self.assertEqual(local_to_global(0x2800), 0x02800)   # RAM
+        self.assertEqual(local_to_global(0x3FFF), 0x03FFF)
+        self.assertEqual(local_to_global(0x4000), 0x34000)   # fixed page 0x0D
+        self.assertEqual(local_to_global(0xC85E), 0x3C85E)   # fixed page 0x0F (reset vector)
+        self.assertEqual(local_to_global(0xFFFE), 0x3FFFE)
+        # The paged window follows PPAGE: the keylock firmware's STOP at PPAGE 09:9563.
+        self.assertEqual(local_to_global(0x9563, 0x09), 0x25563)
+        self.assertEqual(local_to_global(0x8000, 0x08), 0x20000)
+        with self.assertRaises(ValueError):
+            local_to_global(0x10000)
 
 
 class S12StopInhibitTestCase(unittest.IsolatedAsyncioTestCase):
@@ -334,7 +354,8 @@ class S12GDBTargetTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(iface.target_register_sizes(), [2, 2, 2, 2, 2, 1, 1, 1, 1])
 
     # Scripted BDM reads in the order target_get_registers() issues them: D, X, Y, SP, PC, CCR
-    # (BDMCCR, an even BDM address so the high byte is valid), then PPAGE (even -> high byte).
+    # (BDMCCR, an even BDM address so the high byte is valid), then PPAGE (0x0015, odd -> low
+    # byte).
     _REG_RESPONSES = [
         bytes([0x01, 0x12, 0x34]), # D   = 0x1234
         bytes([0x01, 0xAA, 0xBB]), # X   = 0xAABB
@@ -342,7 +363,7 @@ class S12GDBTargetTestCase(unittest.IsolatedAsyncioTestCase):
         bytes([0x01, 0x3F, 0xF0]), # SP  = 0x3FF0
         bytes([0x01, 0xC8, 0x5E]), # PC  = 0xC85E
         bytes([0x01, 0xD8, 0x00]), # CCR = 0xD8
-        bytes([0x01, 0x0E, 0x00]), # PPAGE = 0x0E
+        bytes([0x01, 0x00, 0x0E]), # PPAGE = 0x0E
     ]
 
     async def test_target_get_registers_order_and_derivation(self):

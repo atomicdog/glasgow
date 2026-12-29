@@ -53,7 +53,7 @@ DBGXAM_addr  = 0x002A # comparator match address bits 15:8
 DBGXAL_addr  = 0x002B # comparator match address bits 7:0
 
 # CPU/MMC registers in the local register space.
-PPAGE_addr   = 0x0030 # program page index register (MC9S12P128RMV1 §3; GDB's "page" register)
+PPAGE_addr   = 0x0015 # program page index register (MC9S12P128RMV1 §3.3.2.3; GDB's "page")
 
 CCR_S = 0x80 # CPU12 condition-code STOP-disable bit; when set, STOP acts as a two-cycle NOP
 
@@ -67,6 +67,30 @@ DBGTCR_TSOURCE = 0x40
 DBGTCR_TALIGN  = 0x01
 
 _DBG_COMPARATORS = 3 # comparators A, B, C -> up to three hardware instruction breakpoints
+
+
+def local_to_global(address: int, ppage: int = 0) -> int:
+    """Translate a 16-bit CPU local address to the 18-bit global address the DBG comparators match.
+
+    Follows the S12P map (MC9S12P128RMV1 Table 1-3, Figure 1-2) for the 6 KB-RAM derivatives
+    (MC9S12P96/P128, RAM_LOW = 0x2800): registers and RAM map one to one, D-flash sits 0x4000
+    higher, the unpaged P-flash windows are in the top 64 KB of the global map, and the
+    0x8000..0xBFFF window is whichever 16 KB page PPAGE selects. ``ppage`` is only consulted for an
+    address in that window.
+    """
+    if not 0 <= address <= 0xFFFF:
+        raise ValueError(f"local address {address:#x} is not 16-bit")
+    if address < 0x0400:            # registers
+        return address
+    if address < 0x1400:            # D-flash, global 0x0_4400..0x0_53FF
+        return address + 0x4000
+    if address < 0x2800:            # unpaged P-flash, global 0x3_1400..0x3_27FF
+        return 0x30000 | address
+    if address < 0x4000:            # RAM
+        return address
+    if 0x8000 <= address < 0xC000:  # paged P-flash window
+        return ((ppage & 0x0F) << 14) | (address & 0x3FFF)
+    return 0x30000 | address        # unpaged P-flash 0x4000..0x7FFF and 0xC000..0xFFFF
 
 
 class TraceMode(py_enum.IntEnum):
@@ -618,19 +642,37 @@ class DebugS12Interface(GDBRemote):
         """Clear the ARM bit so the comparator and control registers become writable again."""
         await self.write_byte(DBGC1_addr, 0x00)
 
+    async def _breakpoint_globals(self) -> list[int | None]:
+        """The debugger breakpoints as global addresses, one per comparator slot.
+
+        GDB's m68hc12 support works in the 16-bit local map, so a breakpoint below 0x10000 is a
+        local address and is translated; the paged window is taken to mean the page currently in
+        PPAGE. An address of 0x10000 or more is already global.
+        """
+        ppage = None
+        result = []
+        for address in self._gdb_breakpts:
+            if address is not None and address < 0x10000:
+                if 0x8000 <= address < 0xC000 and ppage is None:
+                    ppage = await self.read_byte(PPAGE_addr)
+                address = local_to_global(address, ppage or 0)
+            result.append(address)
+        return result
+
     async def _dbg_program(self) -> bool:
         """Load the configured breakpoints into the comparators and arm the module.
 
-        Each enabled comparator is set to tag the opcode at its match address; a tag hit takes the
-        single-state sequencer straight to its final state, which (with tracing disabled) raises a
-        breakpoint into BDM immediately. Returns whether any breakpoint is active. The module must
+        Each enabled comparator is set to tag the opcode at its (global) match address; a tag hit
+        takes the single-state sequencer straight to its final state, which (with tracing
+        disabled) raises a breakpoint into BDM immediately. Returns whether any breakpoint is active. The module must
         be disarmed before the comparator registers can be written, so this disarms first.
         """
+        breakpts = await self._breakpoint_globals()
         await self.write_byte(DBGC1_addr, 0x00)   # disarm; COMRV = 00
         await self.write_byte(DBGTCR_addr, 0x00)  # tracing off -> break immediately on final state
         await self.write_byte(DBGSCR_addr, 0x00)  # DBGSCR1: any match in State1 -> final state
         any_enabled = False
-        for slot, address in enumerate(self._gdb_breakpts):
+        for slot, address in enumerate(breakpts):
             await self.write_byte(DBGC1_addr, slot) # COMRV selects this comparator's window
             if address is None:
                 await self.write_byte(DBGACTL_addr, 0x00) # COMPE = 0: comparator disabled
