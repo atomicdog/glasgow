@@ -10,10 +10,9 @@
 # does not know a priori. The host recovers it with the SYNC command, which asks the target to
 # emit a 128 BDC-cycle low pulse that the host measures.
 #
-# Every bit time is started by a host-driven falling edge and lasts 16 target BDC cycles. Within
-# a bit time the target samples (host-to-target) or drives (target-to-host) around cycle 10, so
-# the gateware works in units of target BDC cycles throughout, with `divisor` giving the number of
-# sys clock cycles per target BDC cycle.
+# The physical layer -- bit shifting, SYNC measurement, the delay element, and RESET/BKGD control
+# -- is shared with the S12 S12SBDM and lives in `glasgow.gateware.bdm`. This applet layers the
+# HCS08 BDC command set (opcodes, addressing, timing) on top of it.
 
 import re
 import enum as py_enum
@@ -22,258 +21,23 @@ import asyncio
 import argparse
 import subprocess
 
-from amaranth import *
-from amaranth.lib import io, cdc, enum, wiring, stream
-from amaranth.lib.wiring import In, Out
-
 from glasgow.support import logging
 from glasgow.abstract import AbstractAssembly, GlasgowPin
 from glasgow.applet import GlasgowAppletV2, GlasgowAppletError
+from glasgow.gateware.bdm import Command, BackgroundDebugComponent
 
 
 __all__ = ["DebugHCS08Interface", "HCS08Error", "BDCStatus", "LLVMDisassembler"]
 
 
-class _Command(enum.Enum, shape=8):
-    """Opcodes of the command stream consumed by :class:`DebugHCS08Component`."""
+# The target's sync response pulse is 128 BDC cycles long; the recovered divisor is the measured
+# low time divided by this.
+_SYNC_RESPONSE = 128
 
-    SetDivisor = 0x00 # + u16le: sys clock cycles per target BDC clock cycle
-    Sync       = 0x01 # -> u16le: measured low time of the sync response, in sys clock cycles
-    Transmit   = 0x02 # + u8: byte to shift out, MSB first
-    Receive    = 0x03 # -> u8: byte shifted in, MSB first
-    Delay      = 0x04 # delay 16 target BDC cycles (the `d` element of a BDC command)
-    SetReset   = 0x05 # + u8: 0 drives RESET low, 1 releases it
-    SetBkgd    = 0x06 # + u8: 0 drives BKGD low, 1 drives it high, 2 releases it
-
-
-# Bit times, in target BDC clock cycles. The target samples a host-driven bit at cycle 10 and
-# drives a target-to-host bit until cycle 13 (logic 0) or from cycle 7 (logic 1 speedup pulse).
-_BIT_CYCLES     = 16
-_TX_ONE_RELEASE = 4  # drive low for cycles 0..3, then high: target sees 1 at cycle 10
-_TX_ZERO_HOLD   = 13 # drive low for cycles 0..12, then high: target sees 0 at cycle 10
-_RX_DRIVE       = 3  # host must hold low >=2 cycles, then release before the target drives
-_RX_SAMPLE      = 10 # host samples about 10 cycles after it started the bit time
-_SYNC_RESPONSE  = 128 # the target's sync response pulse is 128 BDC cycles long
-
-
-class DebugHCS08Component(wiring.Component):
-    i_stream: In(stream.Signature(8))
-    o_stream: Out(stream.Signature(8))
-
-    def __init__(self, ports, *, sys_clk_period):
-        self._ports = ports
-        # The SYNC request must be low for at least 128 cycles of the slowest BDC clock we could
-        # ever face. 1 ms covers a target BDC clock down to 128 kHz, well below any real part.
-        self._sync_low_cyc = int(1e-3 / sys_clk_period)
-        # Give the target 4x the request length to begin its response before declaring failure.
-        self._sync_wait_cyc = self._sync_low_cyc * 4
-
-        super().__init__()
-
-    def elaborate(self, platform):
-        m = Module()
-
-        m.submodules.bkgd_buffer = bkgd_buffer = io.Buffer("io", self._ports.bkgd)
-        bkgd_i = Signal(init=1)
-        m.submodules += cdc.FFSynchronizer(bkgd_buffer.i, bkgd_i, init=1)
-
-        if self._ports.reset is not None:
-            m.submodules.reset_buffer = reset_buffer = io.Buffer("io", self._ports.reset)
-            # RESET is an open-drain signal: drive low, or release and let the target pull up.
-            reset_assert = Signal()
-            m.d.comb += reset_buffer.o.eq(0)
-            m.d.comb += reset_buffer.oe.eq(reset_assert)
-        else:
-            reset_assert = Signal()
-
-        divisor = Signal(16, init=1)
-
-        # Level driven onto BKGD whenever no transfer is in progress. Released by default, so
-        # the target's on-chip pullup defines the idle level, but the host can hold BKGD low
-        # across a reset to select active background mode.
-        idle_o  = Signal()
-        idle_oe = Signal()
-        m.d.comb += bkgd_buffer.o.eq(idle_o)
-        m.d.comb += bkgd_buffer.oe.eq(idle_oe)
-
-        # `tick` pulses once per target BDC clock cycle.
-        tick_ctr = Signal(16)
-        tick     = Signal()
-        tick_rst = Signal()
-        m.d.comb += tick.eq(tick_ctr == 0)
-        with m.If(tick_rst | tick):
-            m.d.sync += tick_ctr.eq(divisor - 1)
-        with m.Else():
-            m.d.sync += tick_ctr.eq(tick_ctr - 1)
-
-        bit_ctr   = Signal(range(_BIT_CYCLES)) # position within the current bit time
-        bit_index = Signal(range(8))
-        shreg     = Signal(8)
-        is_rx     = Signal()
-
-        timer   = Signal(range(max(self._sync_wait_cyc, self._sync_low_cyc) + 1))
-        measure = Signal(16)
-
-        # Drive levels during a bit time. Outside of shifting the pin is released and held high by
-        # the target's on-chip pullup.
-        tx_bit    = shreg[7]
-        tx_thresh = Mux(tx_bit, _TX_ONE_RELEASE, _TX_ZERO_HOLD)
-
-        with m.FSM():
-            with m.State("Read Command"):
-                m.d.comb += self.i_stream.ready.eq(1)
-                # Keep the bit clock primed so the first bit time is full length.
-                m.d.comb += tick_rst.eq(1)
-                with m.If(self.i_stream.valid):
-                    m.d.sync += bit_ctr.eq(0)
-                    m.d.sync += bit_index.eq(0)
-                    with m.Switch(self.i_stream.payload):
-                        with m.Case(_Command.SetDivisor):
-                            m.next = "Divisor Low"
-                        with m.Case(_Command.Sync):
-                            m.d.sync += timer.eq(self._sync_low_cyc - 1)
-                            m.next = "Sync Low"
-                        with m.Case(_Command.Transmit):
-                            m.next = "Transmit Data"
-                        with m.Case(_Command.Receive):
-                            m.d.sync += is_rx.eq(1)
-                            m.next = "Shift"
-                        with m.Case(_Command.Delay):
-                            m.next = "Delay"
-                        with m.Case(_Command.SetReset):
-                            m.next = "Reset Data"
-                        with m.Case(_Command.SetBkgd):
-                            m.next = "Bkgd Data"
-
-            with m.State("Divisor Low"):
-                m.d.comb += self.i_stream.ready.eq(1)
-                with m.If(self.i_stream.valid):
-                    m.d.sync += divisor[0:8].eq(self.i_stream.payload)
-                    m.next = "Divisor High"
-
-            with m.State("Divisor High"):
-                m.d.comb += self.i_stream.ready.eq(1)
-                with m.If(self.i_stream.valid):
-                    m.d.sync += divisor[8:16].eq(self.i_stream.payload)
-                    m.next = "Read Command"
-
-            with m.State("Reset Data"):
-                m.d.comb += self.i_stream.ready.eq(1)
-                with m.If(self.i_stream.valid):
-                    m.d.sync += reset_assert.eq(self.i_stream.payload == 0)
-                    m.next = "Read Command"
-
-            with m.State("Bkgd Data"):
-                m.d.comb += self.i_stream.ready.eq(1)
-                with m.If(self.i_stream.valid):
-                    m.d.sync += idle_o.eq(self.i_stream.payload == 1)
-                    m.d.sync += idle_oe.eq(self.i_stream.payload != 2)
-                    m.next = "Read Command"
-
-            with m.State("Transmit Data"):
-                m.d.comb += self.i_stream.ready.eq(1)
-                with m.If(self.i_stream.valid):
-                    m.d.sync += shreg.eq(self.i_stream.payload)
-                    m.d.sync += is_rx.eq(0)
-                    m.next = "Shift"
-
-            # One state shifts a whole byte, in either direction, MSB first.
-            with m.State("Shift"):
-                with m.If(is_rx):
-                    m.d.comb += bkgd_buffer.o.eq(0)
-                    m.d.comb += bkgd_buffer.oe.eq(bit_ctr < _RX_DRIVE)
-                with m.Else():
-                    m.d.comb += bkgd_buffer.o.eq(bit_ctr >= tx_thresh)
-                    m.d.comb += bkgd_buffer.oe.eq(1)
-
-                with m.If(tick):
-                    with m.If(is_rx & (bit_ctr == _RX_SAMPLE)):
-                        m.d.sync += shreg.eq(Cat(bkgd_i, shreg[0:7]))
-                    with m.If(bit_ctr == _BIT_CYCLES - 1):
-                        m.d.sync += bit_ctr.eq(0)
-                        with m.If(~is_rx):
-                            m.d.sync += shreg.eq(Cat(C(0, 1), shreg[0:7]))
-                        m.d.sync += bit_index.eq(bit_index + 1)
-                        with m.If(bit_index == 7):
-                            with m.If(is_rx):
-                                m.next = "Receive Data"
-                            with m.Else():
-                                m.next = "Read Command"
-                    with m.Else():
-                        m.d.sync += bit_ctr.eq(bit_ctr + 1)
-
-            with m.State("Receive Data"):
-                m.d.comb += self.o_stream.payload.eq(shreg)
-                m.d.comb += self.o_stream.valid.eq(1)
-                with m.If(self.o_stream.ready):
-                    m.next = "Read Command"
-
-            # A `d` element: 16 BDC cycles of idle to let the target complete a CPU operation.
-            with m.State("Delay"):
-                with m.If(tick):
-                    with m.If(bit_ctr == _BIT_CYCLES - 1):
-                        m.next = "Read Command"
-                    with m.Else():
-                        m.d.sync += bit_ctr.eq(bit_ctr + 1)
-
-            # SYNC: drive a long low, release, then measure the target's 128-cycle response.
-            with m.State("Sync Low"):
-                m.d.comb += bkgd_buffer.o.eq(0)
-                m.d.comb += bkgd_buffer.oe.eq(1)
-                m.d.sync += timer.eq(timer - 1)
-                with m.If(timer == 0):
-                    m.next = "Sync Speedup"
-
-            with m.State("Sync Speedup"):
-                # One cycle of active high to force a fast rise before going high-impedance.
-                m.d.comb += bkgd_buffer.o.eq(1)
-                m.d.comb += bkgd_buffer.oe.eq(1)
-                m.d.sync += timer.eq(self._sync_wait_cyc - 1)
-                m.d.sync += measure.eq(0)
-                m.next = "Sync Release"
-
-            with m.State("Sync Release"):
-                # The input synchroniser still reports our own low drive for a couple of cycles
-                # after the pin is released. Wait for it to catch up with the released line,
-                # otherwise the stale low reads as a zero-length response from the target.
-                m.d.sync += timer.eq(timer - 1)
-                with m.If(bkgd_i):
-                    m.next = "Sync Wait"
-                with m.Elif(timer == 0):
-                    m.d.sync += measure.eq(0)
-                    m.next = "Sync Result Low"
-
-            with m.State("Sync Wait"):
-                m.d.sync += timer.eq(timer - 1)
-                with m.If(~bkgd_i):
-                    m.next = "Sync Measure"
-                with m.Elif(timer == 0):
-                    # No response: report 0, which the host reads as "no target".
-                    m.d.sync += measure.eq(0)
-                    m.next = "Sync Result Low"
-
-            with m.State("Sync Measure"):
-                with m.If(bkgd_i):
-                    m.next = "Sync Result Low"
-                with m.Elif(measure.all()):
-                    # Saturate rather than wrap, so an absurdly slow target reads as an error.
-                    m.next = "Sync Result Low"
-                with m.Else():
-                    m.d.sync += measure.eq(measure + 1)
-
-            with m.State("Sync Result Low"):
-                m.d.comb += self.o_stream.payload.eq(measure[0:8])
-                m.d.comb += self.o_stream.valid.eq(1)
-                with m.If(self.o_stream.ready):
-                    m.next = "Sync Result High"
-
-            with m.State("Sync Result High"):
-                m.d.comb += self.o_stream.payload.eq(measure[8:16])
-                m.d.comb += self.o_stream.valid.eq(1)
-                with m.If(self.o_stream.ready):
-                    m.next = "Read Command"
-
-        return m
+# The `d` element of a BDC command: 16 target BDC cycles of idle to let the target complete a CPU
+# operation when the hardware handshake is not in use. The shared gateware `Delay` takes a cycle
+# count, so the fixed-length HCS08 element is encoded as `Delay(16)`.
+_DELAY_CYCLES = 16
 
 
 class HCS08Error(GlasgowAppletError):
@@ -428,7 +192,7 @@ class DebugHCS08Interface:
             assembly.use_pulls({reset: "high"})
         ports = assembly.add_port_group(bkgd=bkgd, reset=reset)
         component = assembly.add_submodule(
-            DebugHCS08Component(ports, sys_clk_period=assembly.sys_clk_period))
+            BackgroundDebugComponent(ports, sys_clk_period=assembly.sys_clk_period))
         self._pipe = assembly.add_inout_pipe(component.o_stream, component.i_stream)
         self._sys_clk_period = assembly.sys_clk_period
         self._has_reset = reset is not None
@@ -452,7 +216,7 @@ class DebugHCS08Interface:
         Drives the SYNC request and measures the target's 128-cycle response pulse, then configures
         the gateware bit timing to match. Returns the recovered BDC clock frequency, in Hz.
         """
-        await self._pipe.send([_Command.Sync.value])
+        await self._pipe.send([Command.Sync.value])
         await self._pipe.flush()
         count, = struct.unpack("<H", await self._pipe.recv(2))
         if count == 0:
@@ -462,7 +226,7 @@ class DebugHCS08Interface:
         # The response is 128 BDC cycles, so one BDC cycle is count/128 sys clock cycles.
         divisor = max(1, round(count / _SYNC_RESPONSE))
         self._divisor = divisor
-        await self._pipe.send(struct.pack("<BH", _Command.SetDivisor.value, divisor))
+        await self._pipe.send(struct.pack("<BH", Command.SetDivisor.value, divisor))
         await self._pipe.flush()
         frequency = 1.0 / (divisor * self._sys_clk_period)
         self._log(f"sync count={count} divisor={divisor} freq={frequency/1e6:.3f}MHz")
@@ -477,16 +241,16 @@ class DebugHCS08Interface:
         """
         if self._divisor is None:
             raise HCS08Error("BDC bit timing is not configured; call sync() first")
-        seq = bytearray([_Command.Transmit.value, opcode])
+        seq = bytearray([Command.Transmit.value, opcode])
         if address is not None:
-            seq += bytes([_Command.Transmit.value, (address >> 8) & 0xFF,
-                          _Command.Transmit.value, address & 0xFF])
+            seq += bytes([Command.Transmit.value, (address >> 8) & 0xFF,
+                          Command.Transmit.value, address & 0xFF])
         for byte in write:
-            seq += bytes([_Command.Transmit.value, byte])
+            seq += bytes([Command.Transmit.value, byte])
         if delay:
-            seq += bytes([_Command.Delay.value])
+            seq += struct.pack("<BH", Command.Delay.value, _DELAY_CYCLES)
         count = read + (1 if status else 0)
-        seq += bytes([_Command.Receive.value]) * count
+        seq += bytes([Command.Receive.value]) * count
         return bytes(seq), count
 
     async def _command(self, opcode: int, **kwargs) -> bytes:
@@ -769,7 +533,7 @@ class DebugHCS08Interface:
         """Drive the target RESET pin low, or release it."""
         if not self._has_reset:
             raise HCS08Error("no RESET pin was assigned; pass --reset to use target reset")
-        await self._pipe.send([_Command.SetReset.value, 0 if asserted else 1])
+        await self._pipe.send([Command.SetReset.value, 0 if asserted else 1])
         await self._pipe.flush()
 
     async def set_bkgd(self, level: int | None):
@@ -778,7 +542,7 @@ class DebugHCS08Interface:
         Only meaningful between transfers; any transfer overrides the held level for its duration
         and the held level is restored afterwards.
         """
-        await self._pipe.send([_Command.SetBkgd.value, 2 if level is None else level])
+        await self._pipe.send([Command.SetBkgd.value, 2 if level is None else level])
         await self._pipe.flush()
 
     async def reset_into_bdm(self):

@@ -11,33 +11,33 @@
 {"self": "hcs08_iface._pipe", "call": "recv", "kind": "asyncmethod", "args": [2], "kwargs": {}, "result": {"__class__": "memoryview", "hex": "f005"}}
 {"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "000c00"}], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "flush", "kind": "asyncmethod", "args": [], "kwargs": {}, "result": null}
-{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "02d604"}], "kwargs": {}, "result": null}
+{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "02d6041000"}], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "flush", "kind": "asyncmethod", "args": [], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "02e403"}], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "flush", "kind": "asyncmethod", "args": [], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "recv", "kind": "asyncmethod", "args": [1], "kwargs": {}, "result": {"__class__": "memoryview", "hex": "c8"}}
-{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "0248023c04"}], "kwargs": {}, "result": null}
+{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "0248023c041000"}], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "flush", "kind": "asyncmethod", "args": [], "kwargs": {}, "result": null}
-{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "024c0212023404"}], "kwargs": {}, "result": null}
+{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "024c02120234041000"}], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "flush", "kind": "asyncmethod", "args": [], "kwargs": {}, "result": null}
-{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "024f0208025f04"}], "kwargs": {}, "result": null}
+{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "024f0208025f041000"}], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "flush", "kind": "asyncmethod", "args": [], "kwargs": {}, "result": null}
-{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "024b0218028104"}], "kwargs": {}, "result": null}
+{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "024b02180281041000"}], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "flush", "kind": "asyncmethod", "args": [], "kwargs": {}, "result": null}
-{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "0249020804"}], "kwargs": {}, "result": null}
+{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "02490208041000"}], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "flush", "kind": "asyncmethod", "args": [], "kwargs": {}, "result": null}
-{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "02680403"}], "kwargs": {}, "result": null}
+{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "026804100003"}], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "flush", "kind": "asyncmethod", "args": [], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "recv", "kind": "asyncmethod", "args": [1], "kwargs": {}, "result": {"__class__": "memoryview", "hex": "3c"}}
-{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "026c040303"}], "kwargs": {}, "result": null}
+{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "026c0410000303"}], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "flush", "kind": "asyncmethod", "args": [], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "recv", "kind": "asyncmethod", "args": [2], "kwargs": {}, "result": {"__class__": "memoryview", "hex": "1234"}}
-{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "026f040303"}], "kwargs": {}, "result": null}
+{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "026f0410000303"}], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "flush", "kind": "asyncmethod", "args": [], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "recv", "kind": "asyncmethod", "args": [2], "kwargs": {}, "result": {"__class__": "memoryview", "hex": "085f"}}
-{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "026b040303"}], "kwargs": {}, "result": null}
+{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "026b0410000303"}], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "flush", "kind": "asyncmethod", "args": [], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "recv", "kind": "asyncmethod", "args": [2], "kwargs": {}, "result": {"__class__": "memoryview", "hex": "1881"}}
-{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "02690403"}], "kwargs": {}, "result": null}
+{"self": "hcs08_iface._pipe", "call": "send", "kind": "asyncmethod", "args": [{"__class__": "bytes", "hex": "026904100003"}], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "flush", "kind": "asyncmethod", "args": [], "kwargs": {}, "result": null}
 {"self": "hcs08_iface._pipe", "call": "recv", "kind": "asyncmethod", "args": [1], "kwargs": {}, "result": {"__class__": "memoryview", "hex": "68"}}

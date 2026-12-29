@@ -6,11 +6,13 @@ from amaranth.lib import io
 from amaranth.sim import Simulator
 
 from glasgow.gateware.ports import PortGroup
+from glasgow.gateware.bdm import (Command as _Command, BackgroundDebugComponent,
+                                  _BIT_CYCLES, _RX_SAMPLE, _TX_ONE_RELEASE, _TX_ZERO_HOLD)
 from glasgow.applet import (GlasgowAppletV2TestCase, synthesis_test, applet_v2_hardware_test)
 
-from . import (DebugHCS08Applet, DebugHCS08Component, DebugHCS08Interface, HCS08Error, BDCStatus,
-               _Command, _BDC, _BIT_CYCLES, _RX_SAMPLE, _SYNC_RESPONSE, _DVF_RETRIES,
-               _TX_ONE_RELEASE, _TX_ZERO_HOLD, parse_srecord, coalesce,
+from . import (DebugHCS08Applet, DebugHCS08Interface, HCS08Error, BDCStatus,
+               _BDC, _SYNC_RESPONSE, _DVF_RETRIES,
+               parse_srecord, coalesce,
                FCMD_addr, FCMD_MASS_ERASE, FCMD_BLANK_CHECK, FCMD_BURST_PROGRAM,
                LLVMDisassembler, fixup_branch_target)
 
@@ -80,7 +82,7 @@ class _Harness(Elaboratable):
         self.bkgd = io.SimulationPort("io", 1)
         self.target_low = Signal() # when high, the modelled target pulls BKGD low
         # A short sys clock period keeps the SYNC request (fixed at 1 ms) cheap to simulate.
-        self.dut = DebugHCS08Component(
+        self.dut = BackgroundDebugComponent(
             PortGroup(bkgd=self.bkgd, reset=None), sys_clk_period=1e-5)
 
     def elaborate(self, platform):
@@ -436,10 +438,11 @@ class DebugHCS08AppletTestCase(GlasgowAppletV2TestCase, applet=DebugHCS08Applet)
         first = bytes([0x00, 0x11]) + bytes([BDCStatus.DVF, 0x00]) + bytes([0x00, 0x33])
         iface = self._stub_interface([first, bytes([0x00, 0x22])])
         self.assertEqual(asyncio.run(iface.read(0x2000, 3)), b"\x11\x22\x33")
-        # The retry carries exactly one command, for the middle address only: opcode, two address
-        # bytes and a delay, each Transmit-prefixed, then two Receive opcodes.
+        # The retry carries exactly one command, for the middle address only: a Transmit-prefixed
+        # opcode and two address bytes (6 bytes), a Delay with its u16 cycle count (3 bytes), then
+        # two Receive opcodes (2 bytes).
         retry = iface._pipe.sent[1]
-        self.assertEqual(len(retry), 9)
+        self.assertEqual(len(retry), 11)
         self.assertEqual((retry[1], retry[3], retry[5]), (_BDC.READ_BYTE_WS, 0x20, 0x01))
 
     # === Single stepping ===
