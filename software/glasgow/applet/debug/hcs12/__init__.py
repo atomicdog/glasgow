@@ -549,6 +549,17 @@ class DebugS12Interface(GDBRemote):
         Holds BKGD low across the rising edge of RESET, which selects special single-chip mode, in
         which background debug is enabled and active out of reset. This is the way to gain control
         of a target whose flash is blank or whose program does not enable the BDM.
+
+        Out of reset the CPU is parked in the BDM firmware ROM (PC in 0xFF00..), not at the
+        application entry, so a bare ``go`` would resume the firmware rather than boot the program.
+        Load the reset vector (the word at 0xFFFE) into PC so that ``go``/``step`` begins the user
+        program at its first instruction. An erased vector (0xFFFF, i.e. blank flash) is left alone,
+        since there is no application to enter.
+
+        The target's ACK handshake is off coming out of reset, so enable it before the vector load:
+        ACK is the reliable completion mechanism, and the load must read memory and write PC before
+        the applet has had a chance to configure the handshake. A caller that wants fixed delays can
+        still switch the handshake off afterwards.
         """
         if not self._has_reset:
             raise S12Error("no RESET pin was assigned; pass --reset to use target reset")
@@ -561,6 +572,14 @@ class DebugS12Interface(GDBRemote):
         await self.set_bkgd(None)
         await asyncio.sleep(0.001)
         await self.sync()
+        await self.ack_enable()
+        vector = await self.read(0xFFFE, 2)
+        reset_pc = (vector[0] << 8) | vector[1]
+        if reset_pc == 0xFFFF:
+            self._log("reset vector is erased (0xFFFF); leaving PC parked in BDM firmware")
+        else:
+            await self.write_pc(reset_pc)
+            self._log(f"loaded reset vector: PC={reset_pc:#06x}")
 
     async def reset_into_user(self):
         """Reset the target into the normal user program."""

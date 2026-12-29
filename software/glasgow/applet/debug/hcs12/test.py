@@ -164,6 +164,42 @@ class S12BreakpointTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_DBG_COMPARATORS, 3)
 
 
+class S12ResetVectorTestCase(unittest.IsolatedAsyncioTestCase):
+    # reset_into_bdm parks the CPU in the BDM firmware ROM; it must then load the application's
+    # reset vector into PC so that `go`/`step` boots the user program. The pin/SYNC/read/write
+    # primitives are covered elsewhere, so these stub them and check only the vector handling.
+    def _wire(self, iface, vector_bytes):
+        order = []
+        async def set_bkgd(level): order.append(("bkgd", level))
+        async def set_reset(asserted): order.append(("reset", asserted))
+        async def sync(): order.append(("sync",)); return 8e6
+        async def ack_enable(): order.append(("ack_enable",))
+        async def read(address, length):
+            order.append(("read", address, length))
+            return vector_bytes
+        written = []
+        async def write_pc(value): order.append(("pc", value)); written.append(value)
+        iface.set_bkgd, iface.set_reset, iface.sync = set_bkgd, set_reset, sync
+        iface.ack_enable, iface.read, iface.write_pc = ack_enable, read, write_pc
+        return order, written
+
+    async def test_reset_into_bdm_loads_reset_vector(self):
+        iface = _make_iface([])
+        order, written = self._wire(iface, bytes([0xC8, 0x5E]))
+        await iface.reset_into_bdm()
+        self.assertEqual(written, [0xC85E])
+        # The vector is read (from 0xFFFE) only after SYNC, and PC is written after that.
+        self.assertEqual(order[-2:], [("read", 0xFFFE, 2), ("pc", 0xC85E)])
+        self.assertLess(order.index(("sync",)), order.index(("read", 0xFFFE, 2)))
+
+    async def test_reset_into_bdm_leaves_erased_vector_alone(self):
+        iface = _make_iface([])
+        order, written = self._wire(iface, bytes([0xFF, 0xFF]))
+        await iface.reset_into_bdm()
+        self.assertEqual(written, [])  # blank flash: no application to enter, PC stays parked
+        self.assertNotIn(("pc", 0xFFFF), order)
+
+
 class S12TraceDecodeTestCase(unittest.TestCase):
     def test_change_of_flow(self):
         # line = field2<<16 | PC[15:0]; field2 bit3=CSD (dest), bit2=CVA (vector), 1:0=PC[17:16].
