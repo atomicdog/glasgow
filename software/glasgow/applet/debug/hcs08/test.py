@@ -7,7 +7,8 @@ from amaranth.sim import Simulator
 
 from glasgow.gateware.ports import PortGroup
 from glasgow.gateware.bdm import (Command as _Command, BackgroundDebugComponent,
-                                  _BIT_CYCLES, _RX_SAMPLE, _TX_ONE_RELEASE, _TX_ZERO_HOLD)
+                                  _BIT_CYCLES, _RX_SAMPLE, _TX_ONE_RELEASE, _TX_ZERO_HOLD,
+                                  _ACK_GUARD)
 from glasgow.applet import (GlasgowAppletV2TestCase, synthesis_test, applet_v2_hardware_test)
 
 from . import (DebugHCS08Applet, DebugHCS08Interface, HCS08Error, BDCStatus,
@@ -275,6 +276,37 @@ class DebugHCS08AppletTestCase(GlasgowAppletV2TestCase, applet=DebugHCS08Applet)
 
         self._simulate(testbench)
         self.assertEqual(seen, [1])
+
+    def test_await_ack_guards_the_speedup_pulse(self):
+        """AwaitAck must not report the ACK until the target's speedup pulse is over.
+
+        A receive queued behind the AwaitAck starts its first bit time as soon as the result is
+        out. If that edge lands on the target's post-ACK speedup pulse the target misses it and the
+        received word arrives one bit late, so the result is held for a guard after the pulse.
+        """
+        delay = []
+
+        async def testbench(ctx, harness):
+            dut = harness.dut
+            await _send(ctx, dut, [_Command.SetDivisor.value, DIVISOR, 0x00,
+                                   _Command.AwaitAck.value])
+            for _ in range(8 * DIVISOR):
+                await ctx.tick()
+            ctx.set(harness.target_low, 1)
+            for _ in range(16 * DIVISOR):
+                await ctx.tick()
+            ctx.set(harness.target_low, 0)
+            cycles = 0
+            while not ctx.get(dut.o_stream.valid):
+                await ctx.tick()
+                cycles += 1
+            delay.append(cycles)
+            await _recv(ctx, dut, 1)
+
+        self._simulate(testbench)
+        cycles, = delay
+        self.assertGreaterEqual(cycles, _ACK_GUARD * DIVISOR)
+        self.assertLess(cycles, (_ACK_GUARD + 2) * DIVISOR)
 
     def test_await_ack_times_out_without_pulse(self):
         """AwaitAck reports 0 when no ACK pulse follows, even after an initial residual low.

@@ -45,6 +45,11 @@ _TX_ZERO_HOLD   = 13 # drive low for cycles 0..12, then high: target sees 0 at c
 _RX_DRIVE       = 3  # host must hold low >=2 cycles, then release before the target drives
 _RX_SAMPLE      = 10 # host samples about 10 cycles after it started the bit time
 _SYNC_RESPONSE  = 128 # the target's sync response pulse is 128 target cycles long
+# After the ACK pulse the target drives a brief speedup pulse high, and the earliest start of the
+# next bit is some time after that (MC9S12P128RMV1 Figure 5-10). A host bit edge that lands on the
+# speedup pulse is not seen by the target, so it answers the next bit time instead: received data
+# then arrives one bit late, with an idle 1 at the top (seen on silicon, e.g. 0x80 read as 0x40).
+_ACK_GUARD      = 16 # target cycles to wait after the ACK pulse before the next bit time
 
 
 class BackgroundDebugComponent(wiring.Component):
@@ -261,15 +266,24 @@ class BackgroundDebugComponent(wiring.Component):
             with m.State("Ack Wait High"):
                 m.d.comb += bkgd_buffer.oe.eq(0)
                 with m.If(bkgd_i):
-                    # Saw the full pulse: low then released back high.
+                    # Saw the full pulse: low then released back high. Let the speedup pulse end
+                    # before anything else can start a bit time.
                     m.d.sync += ack_seen.eq(1)
-                    m.next = "Ack Result"
+                    m.d.sync += delay_ctr.eq(_ACK_GUARD)
+                    m.next = "Ack Guard"
                 with m.Elif(ack_timer == 0):
                     # Stuck low past the timeout: still an ACK edge, report it as seen.
                     m.d.sync += ack_seen.eq(1)
                     m.next = "Ack Result"
                 with m.Else():
                     m.d.sync += ack_timer.eq(ack_timer - 1)
+
+            with m.State("Ack Guard"):
+                m.d.comb += bkgd_buffer.oe.eq(0)
+                with m.If(delay_ctr == 0):
+                    m.next = "Ack Result"
+                with m.Elif(tick):
+                    m.d.sync += delay_ctr.eq(delay_ctr - 1)
 
             with m.State("Ack Result"):
                 m.d.comb += bkgd_buffer.oe.eq(0)
