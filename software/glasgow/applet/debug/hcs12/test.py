@@ -216,15 +216,50 @@ class S12TraceReadTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(TraceMode.NORMAL, 0)
 
 
-class S12GDBTargetTestCase(unittest.TestCase):
-    def test_target_description_parses(self):
+class S12GDBTargetTestCase(unittest.IsolatedAsyncioTestCase):
+    def test_target_description_declares_arch(self):
         import xml.etree.ElementTree as ET
         iface = _make_iface([])
-        xml = iface.target_features()["target.xml"]
-        root = ET.fromstring(xml)
-        regs = {reg.get("name"): reg for reg in root.iter("reg")}
-        self.assertEqual(set(regs), {"d", "x", "y", "sp", "pc", "ccr"})
-        self.assertEqual(regs["pc"].get("generic"), "pc")
-        self.assertEqual(regs["sp"].get("generic"), "sp")
+        root = ET.fromstring(iface.target_features()["target.xml"])
+        # GDB's m68hc12 gdbarch ignores target-supplied registers, so the description only names the
+        # architecture; GDB then selects its own built-in register set.
+        self.assertEqual(root.findtext("architecture"), "m68hc12")
+        self.assertEqual(list(root.iter("reg")), [])
         self.assertEqual(iface.target_word_size(), 2)
         self.assertEqual(iface.target_endianness(), "big")
+
+    def test_gdb_register_layout_matches_gdb(self):
+        # GDB's built-in m68hc12 `g`-packet order and widths (gdb/m68hc11-tdep.c), as reported by
+        # `maint print remote-registers`: x d y sp pc (16-bit), a b ccr page (8-bit).
+        iface = _make_iface([])
+        self.assertEqual([name for name, _ in iface._GDB_REGISTERS],
+                         ["x", "d", "y", "sp", "pc", "a", "b", "ccr", "page"])
+        self.assertEqual(iface.target_register_sizes(), [2, 2, 2, 2, 2, 1, 1, 1, 1])
+
+    # Scripted BDM reads in the order target_get_registers() issues them: D, X, Y, SP, PC, CCR
+    # (BDMCCR, an even BDM address so the high byte is valid), then PPAGE (even -> high byte).
+    _REG_RESPONSES = [
+        bytes([0x01, 0x12, 0x34]), # D   = 0x1234
+        bytes([0x01, 0xAA, 0xBB]), # X   = 0xAABB
+        bytes([0x01, 0xCC, 0xDD]), # Y   = 0xCCDD
+        bytes([0x01, 0x3F, 0xF0]), # SP  = 0x3FF0
+        bytes([0x01, 0xC8, 0x5E]), # PC  = 0xC85E
+        bytes([0x01, 0xD8, 0x00]), # CCR = 0xD8
+        bytes([0x01, 0x0E, 0x00]), # PPAGE = 0x0E
+    ]
+
+    async def test_target_get_registers_order_and_derivation(self):
+        iface = _make_iface(list(self._REG_RESPONSES))
+        regs = await iface.target_get_registers()
+        # [x, d, y, sp, pc, a, b, ccr, page]; A and B are the halves of D.
+        self.assertEqual(regs,
+            [0xAABB, 0x1234, 0xCCDD, 0x3FF0, 0xC85E, 0x12, 0x34, 0xD8, 0x0E])
+
+    async def test_gdb_g_packet_mixed_widths(self):
+        # End-to-end through the GDB-remote layer: the `g` reply must pack the 16-bit registers as
+        # two bytes and the 8-bit registers (a, b, ccr, page) as one byte each -- 14 bytes total.
+        iface = _make_iface(list(self._REG_RESPONSES))
+        iface._GDBRemote__quirk_byteorder = False
+        iface._GDBRemote__error_strings = None
+        packet = await iface._gdb_process(b"g", None)
+        self.assertEqual(packet, b"aabb1234ccdd3ff0c85e1234d80e")

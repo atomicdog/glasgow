@@ -52,6 +52,9 @@ DBGXAH_addr  = 0x0029 # comparator match address bits 17:16
 DBGXAM_addr  = 0x002A # comparator match address bits 15:8
 DBGXAL_addr  = 0x002B # comparator match address bits 7:0
 
+# CPU/MMC registers in the local register space.
+PPAGE_addr   = 0x0030 # program page index register (MC9S12P128RMV1 §3; GDB's "page" register)
+
 DBGC1_ARM      = 0x80
 DBGC1_TRIG     = 0x40
 DBGC1_BDM      = 0x10
@@ -667,23 +670,32 @@ class DebugS12Interface(GDBRemote):
 
     # === GDB remote protocol ===
     #
-    # The target description below is a best-effort CPU12 register map (D, X, Y, SP, PC, CCR). It
-    # has NOT been verified against a GDB that knows the m68hc12 architecture, because none was
-    # available when this was written; the single-arch system GDB cannot load m68hc12. At bring-up
-    # with gdb-multiarch, confirm the `g`-packet order and widths match what GDB expects, and in
-    # particular that reading `$pc`/`$sp` yields the values `status` reports.
+    # The `g`-packet layout matches GDB's own built-in m68hc12 register file (gdb/m68hc11-tdep.c),
+    # verified against m68hc11-elf-gdb (GDB 18.1, `maint print remote-registers`):
+    #
+    #     nr 0 x(2) 1 d(2) 2 y(2) 3 sp(2) 4 pc(2) 5 a(1) 6 b(1) 7 ccr(1) 8 page(1)   = 14 bytes
+    #
+    # GDB's m68hc11/m68hc12 gdbarch does NOT honour target-supplied register descriptions ("Target-
+    # supplied registers are not supported by the current architecture"), so we must serve exactly
+    # this order and these widths; the target description below only selects the architecture, which
+    # lets GDB pick its built-in register set without the user running `set architecture`. A and B
+    # are the halves of D; `page` is the PPAGE register. The mixed 16-/8-bit widths are reported to
+    # the GDB-remote layer through target_register_sizes().
     #
     # Breakpoints map onto the DBG module's three comparators, so this target offers three hardware
     # instruction breakpoints and declines software breakpoints (which would mean rewriting flash).
 
     _GDB_REGISTERS = [
-        # (name, size in bytes), in `g`-packet order.
-        ("d",   2),
-        ("x",   2),
-        ("y",   2),
-        ("sp",  2),
-        ("pc",  2),
-        ("ccr", 1),
+        # (name, size in bytes), in GDB's m68hc12 `g`-packet order.
+        ("x",    2),
+        ("d",    2),
+        ("y",    2),
+        ("sp",   2),
+        ("pc",   2),
+        ("a",    1),
+        ("b",    1),
+        ("ccr",  1),
+        ("page", 1),
     ]
 
     def gdb_log(self, level, message, *args):
@@ -698,21 +710,19 @@ class DebugS12Interface(GDBRemote):
     def target_triple(self) -> str:
         return "m68hc12-unknown-none-elf"
 
+    def target_register_sizes(self) -> list[int]:
+        return [size for _name, size in self._GDB_REGISTERS]
+
     def target_features(self) -> dict[str, bytes]:
+        # Only the architecture is supplied: GDB's m68hc12 gdbarch ignores target-described
+        # registers, so declaring them is pointless (and warns). Naming the architecture lets GDB
+        # select its built-in m68hc12 register set automatically, so `set architecture` is optional.
         return {
             "target.xml": b"""
                 <?xml version="1.0"?>
                 <!DOCTYPE target SYSTEM "gdb-target.dtd">
                 <target version="1.0">
                     <architecture>m68hc12</architecture>
-                    <feature name="org.gnu.gdb.m68hc12.core">
-                        <reg name="d" regnum="0" bitsize="16" type="int"/>
-                        <reg name="x" regnum="1" bitsize="16" type="data_ptr"/>
-                        <reg name="y" regnum="2" bitsize="16" type="data_ptr"/>
-                        <reg name="sp" regnum="3" bitsize="16" generic="sp" type="data_ptr"/>
-                        <reg name="pc" regnum="4" bitsize="16" generic="pc" type="code_ptr"/>
-                        <reg name="ccr" regnum="5" bitsize="8" generic="flags" type="int"/>
-                    </feature>
                 </target>
             """.strip()
         }
@@ -754,18 +764,20 @@ class DebugS12Interface(GDBRemote):
             await self.go()
             self._gdb_halted = False
 
-    async def _gdb_read_registers(self) -> dict[str, int]:
-        return {
-            "d":   await self.read_d(),
-            "x":   await self.read_x(),
-            "y":   await self.read_y(),
-            "sp":  await self.read_sp(),
-            "pc":  await self.read_pc(),
-            "ccr": await self.read_ccr(),
-        }
-
     async def target_get_registers(self) -> list[int]:
-        values = await self._gdb_read_registers()
+        # D is read once; A and B are its high and low halves, so they need no separate read.
+        d = await self.read_d()
+        values = {
+            "x":    await self.read_x(),
+            "d":    d,
+            "y":    await self.read_y(),
+            "sp":   await self.read_sp(),
+            "pc":   await self.read_pc(),
+            "a":    (d >> 8) & 0xFF,
+            "b":    d & 0xFF,
+            "ccr":  await self.read_ccr(),
+            "page": await self.read_byte(PPAGE_addr),
+        }
         return [values[name] for name, _size in self._GDB_REGISTERS]
 
     async def target_set_registers(self, values: list[int]):
@@ -774,15 +786,29 @@ class DebugS12Interface(GDBRemote):
 
     async def target_get_register(self, number: int) -> int:
         name, _size = self._GDB_REGISTERS[number]
-        return (await self._gdb_read_registers())[name]
+        match name:
+            case "x":    return await self.read_x()
+            case "d":    return await self.read_d()
+            case "y":    return await self.read_y()
+            case "sp":   return await self.read_sp()
+            case "pc":   return await self.read_pc()
+            case "a":    return ((await self.read_d()) >> 8) & 0xFF
+            case "b":    return (await self.read_d()) & 0xFF
+            case "ccr":  return await self.read_ccr()
+            case "page": return await self.read_byte(PPAGE_addr)
 
     async def target_set_register(self, number: int, value: int):
         name, _size = self._GDB_REGISTERS[number]
-        setters = {
-            "d": self.write_d, "x": self.write_x, "y": self.write_y,
-            "sp": self.write_sp, "pc": self.write_pc, "ccr": self.write_ccr,
-        }
-        await setters[name](value)
+        match name:
+            case "x":    await self.write_x(value)
+            case "d":    await self.write_d(value)
+            case "y":    await self.write_y(value)
+            case "sp":   await self.write_sp(value)
+            case "pc":   await self.write_pc(value)
+            case "a":    await self.write_d(((value & 0xFF) << 8) | ((await self.read_d()) & 0xFF))
+            case "b":    await self.write_d(((await self.read_d()) & 0xFF00) | (value & 0xFF))
+            case "ccr":  await self.write_ccr(value)
+            case "page": await self.write_byte(PPAGE_addr, value & 0xFF)
 
     async def target_read_memory(self, address: int, length: int) -> bytes:
         return await self.read(address, length)
