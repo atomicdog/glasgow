@@ -55,6 +55,8 @@ DBGXAL_addr  = 0x002B # comparator match address bits 7:0
 # CPU/MMC registers in the local register space.
 PPAGE_addr   = 0x0030 # program page index register (MC9S12P128RMV1 §3; GDB's "page" register)
 
+CCR_S = 0x80 # CPU12 condition-code STOP-disable bit; when set, STOP acts as a two-cycle NOP
+
 DBGC1_ARM      = 0x80
 DBGC1_TRIG     = 0x40
 DBGC1_BDM      = 0x10
@@ -220,6 +222,7 @@ class DebugS12Interface(GDBRemote):
         self._has_reset = reset is not None
         self._divisor = None
         self._ack = True # use the hardware handshake unless ack_disable() is called
+        self._inhibit_stop = False # when set, force CCR.S before resuming so STOP cannot run
 
         # GDB server state; see the "GDB remote protocol" section below.
         self._gdb_halted   = True
@@ -512,9 +515,25 @@ class DebugS12Interface(GDBRemote):
             "CCR": await self.read_ccr(),
         }
 
+    async def _apply_stop_inhibit(self):
+        """If configured, set the CCR STOP-disable bit so a STOP in the resumed code is a NOP.
+
+        A target that executes STOP can gate off the clocks the BDM runs on, so it stops
+        acknowledging and the debug link drops until the next reset. Forcing CCR.S before every
+        resume keeps run-control alive through a low-power idle loop. WAI does not have this problem
+        (its bus clock keeps running), so it is left to execute normally. The write lands in the
+        BDMCCR holding register, which the BDM copies into the CPU on GO/TRACE1.
+        """
+        if not self._inhibit_stop:
+            return
+        ccr = await self.read_ccr()
+        if not (ccr & CCR_S):
+            await self.write_ccr(ccr | CCR_S)
+
     async def go(self):
         """Resume execution of the user program."""
         await self._require_active()
+        await self._apply_stop_inhibit()
         self._log("go")
         wait, ackn = self._wait(_DELAY_RUN)
         data = await self._exec(bytes([Command.Transmit.value, _FW.GO]) + wait, ackn)
@@ -524,6 +543,7 @@ class DebugS12Interface(GDBRemote):
     async def step(self) -> dict[str, int]:
         """Execute one instruction and return the CPU registers at the resulting PC."""
         await self._require_active()
+        await self._apply_stop_inhibit()
         self._log("trace1")
         wait, ackn = self._wait(_DELAY_RUN)
         data = await self._exec(bytes([Command.Transmit.value, _FW.TRACE1]) + wait, ackn)
@@ -907,8 +927,13 @@ class DebugS12Applet(GlasgowAppletV2):
         parser.add_argument(
             "--no-ack", default=False, action="store_true",
             help="use fixed delays instead of the hardware-handshake ACK pulse")
+        parser.add_argument(
+            "--inhibit-stop", default=False, action="store_true",
+            help="force CCR.S before resuming so the STOP instruction is a NOP; keeps run-control "
+                 "alive through a low-power idle loop that would otherwise drop the BDM link")
 
     async def setup(self, args):
+        self.s12_iface._inhibit_stop = args.inhibit_stop
         if args.reset_into_bdm:
             await self.s12_iface.reset_into_bdm()
         else:

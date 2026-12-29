@@ -45,6 +45,7 @@ def _make_iface(responses, *, ack=True):
     iface._divisor = 4
     iface._has_reset = True
     iface._ack = ack
+    iface._inhibit_stop = False
     iface._gdb_halted = True
     iface._gdb_breakpts = [None] * _DBG_COMPARATORS
     return iface
@@ -198,6 +199,47 @@ class S12ResetVectorTestCase(unittest.IsolatedAsyncioTestCase):
         await iface.reset_into_bdm()
         self.assertEqual(written, [])  # blank flash: no application to enter, PC stays parked
         self.assertNotIn(("pc", 0xFFFF), order)
+
+
+class S12StopInhibitTestCase(unittest.IsolatedAsyncioTestCase):
+    # With --inhibit-stop, each resume forces CCR.S so a STOP in the running code acts as a NOP and
+    # cannot gate off the clocks the BDM needs to keep acknowledging. The primitives are covered
+    # elsewhere, so these stub them and check only the read-modify-write of CCR around GO.
+    def _wire(self, iface, ccr):
+        writes = []
+        async def require_active(): pass
+        async def read_ccr(): return ccr
+        async def write_ccr(value): writes.append(value)
+        async def _exec(seq, recv_len): return bytes([0x01]) if recv_len else b""
+        iface._require_active = require_active
+        iface.read_ccr, iface.write_ccr, iface._exec = read_ccr, write_ccr, _exec
+        return writes
+
+    async def test_go_sets_ccr_s_when_inhibiting_stop(self):
+        iface = _make_iface([])
+        iface._inhibit_stop = True
+        writes = self._wire(iface, ccr=0x40)  # S clear
+        await iface.go()
+        self.assertEqual(writes, [0xC0])  # 0x40 | CCR_S(0x80)
+
+    async def test_go_skips_write_when_ccr_s_already_set(self):
+        iface = _make_iface([])
+        iface._inhibit_stop = True
+        writes = self._wire(iface, ccr=0x80)  # S already set -> no redundant write
+        await iface.go()
+        self.assertEqual(writes, [])
+
+    async def test_go_leaves_ccr_alone_by_default(self):
+        iface = _make_iface([])  # _inhibit_stop defaults False
+        touched = []
+        async def require_active(): pass
+        async def read_ccr(): touched.append("read"); return 0x00
+        async def write_ccr(value): touched.append(("write", value))
+        async def _exec(seq, recv_len): return bytes([0x01]) if recv_len else b""
+        iface._require_active = require_active
+        iface.read_ccr, iface.write_ccr, iface._exec = read_ccr, write_ccr, _exec
+        await iface.go()
+        self.assertEqual(touched, [])  # CCR untouched when the flag is off
 
 
 class S12TraceDecodeTestCase(unittest.TestCase):
