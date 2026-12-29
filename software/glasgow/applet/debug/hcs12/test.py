@@ -6,7 +6,7 @@ from glasgow.applet import GlasgowAppletV2TestCase, synthesis_test
 from glasgow.protocol.gdb_remote import GDBRemoteError
 
 from . import (DebugS12Applet, DebugS12Interface, S12Error, _HW, _FW,
-               BDMPPR_addr, _DELAY_HW, _DBG_COMPARATORS, TraceMode,
+               BDMPPR_addr, _DELAY_HW, _DBG_COMPARATORS, TraceMode, BDMStatus,
                decode_change_of_flow, decode_pure_pc, local_to_global)
 
 
@@ -45,9 +45,12 @@ def _make_iface(responses, *, ack=True):
     iface._divisor = 4
     iface._has_reset = True
     iface._ack = ack
-    iface._inhibit_stop = False
+    iface._stop_sites = []
+    iface.stops_skipped = 0
     iface._gdb_halted = True
     iface._gdb_breakpts = [None] * _DBG_COMPARATORS
+    iface._armed_breakpts = []
+    iface._dbg_loaded = None
     return iface
 
 
@@ -221,45 +224,127 @@ class S12AddressMapTestCase(unittest.TestCase):
             local_to_global(0x10000)
 
 
-class S12StopInhibitTestCase(unittest.IsolatedAsyncioTestCase):
-    # With --inhibit-stop, each resume forces CCR.S so a STOP in the running code acts as a NOP and
-    # cannot gate off the clocks the BDM needs to keep acknowledging. The primitives are covered
-    # elsewhere, so these stub them and check only the read-modify-write of CCR around GO.
-    def _wire(self, iface, ccr):
-        writes = []
-        async def require_active(): pass
-        async def read_ccr(): return ccr
-        async def write_ccr(value): writes.append(value)
-        async def _exec(seq, recv_len): return bytes([0x01]) if recv_len else b""
-        iface._require_active = require_active
-        iface.read_ccr, iface.write_ccr, iface._exec = read_ccr, write_ccr, _exec
-        return writes
-
-    async def test_go_sets_ccr_s_when_inhibiting_stop(self):
+class S12StopSiteTestCase(unittest.IsolatedAsyncioTestCase):
+    # A STOP site takes a DBG comparator so the CPU halts before executing STOP; the host steps
+    # over the two-byte instruction and resumes. CCR.S cannot be used instead: firmware that uses
+    # STOP clears S itself (`ANDCC #$7F; STOP`) right before it.
+    def test_stop_sites_take_comparators(self):
         iface = _make_iface([])
-        iface._inhibit_stop = True
-        writes = self._wire(iface, ccr=0x40)  # S clear
-        await iface.go()
-        self.assertEqual(writes, [0xC0])  # 0x40 | CCR_S(0x80)
+        iface.set_stop_sites([0x25563, 0x25563]) # duplicates collapse
+        self.assertEqual(iface._stop_sites, [0x25563])
+        self.assertEqual(len(iface._gdb_breakpts), _DBG_COMPARATORS - 1)
+        with self.assertRaises(S12Error):
+            iface.set_stop_sites([0x30000, 0x30002, 0x30004, 0x30006])
 
-    async def test_go_skips_write_when_ccr_s_already_set(self):
+    async def test_breakpoint_capacity_shrinks(self):
         iface = _make_iface([])
-        iface._inhibit_stop = True
-        writes = self._wire(iface, ccr=0x80)  # S already set -> no redundant write
-        await iface.go()
-        self.assertEqual(writes, [])
+        iface.set_stop_sites([0x25563])
+        await iface.target_set_instr_breakpt(0x1000, 0)
+        await iface.target_set_instr_breakpt(0x2000, 0)
+        with self.assertRaises(GDBRemoteError):
+            await iface.target_set_instr_breakpt(0x3000, 0)
 
-    async def test_go_leaves_ccr_alone_by_default(self):
-        iface = _make_iface([])  # _inhibit_stop defaults False
-        touched = []
-        async def require_active(): pass
-        async def read_ccr(): touched.append("read"); return 0x00
-        async def write_ccr(value): touched.append(("write", value))
-        async def _exec(seq, recv_len): return bytes([0x01]) if recv_len else b""
-        iface._require_active = require_active
-        iface.read_ccr, iface.write_ccr, iface._exec = read_ccr, write_ccr, _exec
-        await iface.go()
-        self.assertEqual(touched, [])  # CCR untouched when the flag is off
+    async def test_dbg_program_stop_site_then_translated_breakpoint(self):
+        iface = _make_iface([bytes([0x01])] * 18)
+        iface.set_stop_sites([0x25563])
+        iface._gdb_breakpts[0] = 0xC85E # GDB's 16-bit local address in fixed flash
+        self.assertTrue(await iface._dbg_program())
+        sent = iface._pipe.sent
+        # Comparator A (COMRV=00) holds the STOP site 0x2_5563 ...
+        a = sent.index(_wb(0x0029, 0x02))
+        self.assertEqual(sent[a:a + 4], [_wb(0x0029, 0x02), _wb(0x002A, 0x55),
+                                         _wb(0x002B, 0x63), _wb(0x0028, 0x21)])
+        # ... comparator B (COMRV=01) the breakpoint, translated to global 0x3_C85E.
+        b = sent.index(_wb(0x0020, 0x01))
+        self.assertEqual(sent[b:b + 5], [_wb(0x0020, 0x01), _wb(0x0029, 0x03), _wb(0x002A, 0xC8),
+                                         _wb(0x002B, 0x5E), _wb(0x0028, 0x21)])
+        self.assertEqual(iface._armed_breakpts, [0x3C85E])
+        self.assertEqual(sent[-1], _wb(0x0020, 0x98))
+
+    def _wire(self, iface, pc, ppage, pc_reads=()):
+        written = []
+        state = {"pc": pc, "reads": list(pc_reads)}
+        async def read_pc():
+            return state["reads"].pop(0) if state["reads"] else state["pc"]
+        async def read_byte(address):
+            assert address == 0x0015, f"PPAGE is at 0x0015, not {address:#06x}"
+            return ppage
+        async def write_pc(value): written.append(value); state["pc"] = value
+        iface.read_pc, iface.read_byte, iface.write_pc = read_pc, read_byte, write_pc
+        return written
+
+    async def test_skip_survives_a_slipped_pc_read(self):
+        # 0x9563 received one bit late reads as 0xCAB1; that one read must not decide the skip.
+        iface = _make_iface([])
+        iface.set_stop_sites([0x25563])
+        written = self._wire(iface, pc=0x9563, ppage=0x09, pc_reads=[0xCAB1])
+        self.assertTrue(await iface._skip_stop_at_pc())
+        self.assertEqual(written, [0x9565])
+
+    async def test_dbg_rearm_only_when_unchanged(self):
+        iface = _make_iface([bytes([0x01])] * 15)
+        iface.set_stop_sites([0x25563])
+        self.assertTrue(await iface._dbg_program())
+        loaded = len(iface._pipe.sent)
+        self.assertTrue(await iface._dbg_program())
+        # The second call only re-arms: a single DBGC1 write.
+        self.assertEqual(iface._pipe.sent[loaded:], [_wb(0x0020, 0x98)])
+
+    async def test_skip_stop_at_site(self):
+        iface = _make_iface([])
+        iface.set_stop_sites([0x25563])
+        written = self._wire(iface, pc=0x9563, ppage=0x09)
+        self.assertTrue(await iface._skip_stop_at_pc())
+        self.assertEqual(written, [0x9565])
+        self.assertEqual(iface.stops_skipped, 1)
+
+    async def test_no_skip_on_other_page(self):
+        # Same local address, different page: a different instruction, so not skipped.
+        iface = _make_iface([])
+        iface.set_stop_sites([0x25563])
+        written = self._wire(iface, pc=0x9563, ppage=0x0A)
+        self.assertFalse(await iface._skip_stop_at_pc())
+        self.assertEqual(written, [])
+
+    async def test_no_skip_when_debugger_breaks_there(self):
+        iface = _make_iface([])
+        iface.set_stop_sites([0x25563])
+        iface._armed_breakpts = [0x25563]
+        written = self._wire(iface, pc=0x9563, ppage=0x09)
+        self.assertFalse(await iface._skip_stop_at_pc())
+        self.assertEqual(written, [])
+
+
+class S12HaltPollTestCase(unittest.IsolatedAsyncioTestCase):
+    # During the firmware's PLL relock a status read has come back bit-slipped on silicon (0x80
+    # ENBDM read as 0x40 BDMACT), which used to be taken as a halt.
+    def _wire(self, iface, statuses):
+        statuses = list(statuses)
+        async def read_status():
+            value = statuses.pop(0)
+            if isinstance(value, Exception):
+                raise value
+            return BDMStatus(value)
+        iface.read_status = read_status
+        return statuses
+
+    async def test_glitched_status_is_not_a_halt(self):
+        iface = _make_iface([])
+        self._wire(iface, [0x40])
+        self.assertFalse(await iface.is_halted())
+
+    async def test_halt_needs_two_agreeing_reads(self):
+        iface = _make_iface([])
+        self._wire(iface, [0xC0, 0x80])
+        self.assertFalse(await iface.is_halted())
+        self._wire(iface, [0xC0, 0xC0])
+        self.assertTrue(await iface.is_halted())
+
+    async def test_wait_halted_retries_a_missed_ack(self):
+        iface = _make_iface([])
+        left = self._wire(iface, [0x80, S12Error("no ACK"), 0x40, 0xC0, 0xC0])
+        self.assertTrue(await iface.wait_halted(timeout=2.0))
+        self.assertEqual(left, [])
 
 
 class S12TraceDecodeTestCase(unittest.TestCase):

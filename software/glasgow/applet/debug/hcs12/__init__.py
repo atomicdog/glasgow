@@ -1,7 +1,7 @@
 # Ref: MC9S12P128 Reference Manual, Rev. 1.13 (MC9S12P128RMV1)
 # Document Number: MC9S12P128RMV1
 #   Chapter 5  Background Debug Module (S12SBDMV1)
-#   Chapter 6  S12S Debug Module (S12SDBGV2)   -- hardware breakpoints/trace, not yet used
+#   Chapter 6  S12S Debug Module (S12SDBGV2)   -- hardware breakpoints and trace
 #   Chapter 13 128 KByte Flash Module (S12FTMRC128K1V1) -- program/erase, not yet implemented
 #
 # The S12SBDM is a single-wire background-debug interface on the BKGD pin, electrically the same
@@ -55,7 +55,7 @@ DBGXAL_addr  = 0x002B # comparator match address bits 7:0
 # CPU/MMC registers in the local register space.
 PPAGE_addr   = 0x0015 # program page index register (MC9S12P128RMV1 §3.3.2.3; GDB's "page")
 
-CCR_S = 0x80 # CPU12 condition-code STOP-disable bit; when set, STOP acts as a two-cycle NOP
+STOP_LENGTH = 2 # the CPU12 STOP instruction is the two-byte opcode 18 3E
 
 DBGC1_ARM      = 0x80
 DBGC1_TRIG     = 0x40
@@ -246,11 +246,14 @@ class DebugS12Interface(GDBRemote):
         self._has_reset = reset is not None
         self._divisor = None
         self._ack = True # use the hardware handshake unless ack_disable() is called
-        self._inhibit_stop = False # when set, force CCR.S before resuming so STOP cannot run
+        self._stop_sites: list[int] = [] # global addresses of STOP instructions to step over
+        self.stops_skipped = 0           # how many times a STOP site has been stepped over
 
         # GDB server state; see the "GDB remote protocol" section below.
         self._gdb_halted   = True
         self._gdb_breakpts = [None] * _DBG_COMPARATORS # comparator slot -> match address
+        self._armed_breakpts: list[int] = [] # global addresses of the breakpoints last armed
+        self._dbg_loaded: tuple | None = None # comparator contents as last loaded, if still valid
 
     def _log(self, message: str, *args):
         self._logger.log(self._level, "S12: " + message, *args)
@@ -468,6 +471,51 @@ class DebugS12Interface(GDBRemote):
         if not (await self.read_status()).bdmact:
             raise S12Error("target is not in active background mode; use `halt` first")
 
+    async def is_halted(self) -> bool:
+        """Return whether the target is in active background mode, tolerating a corrupted read.
+
+        While the target program reprograms its PLL the BDM clock wanders as the loop relocks, and
+        a status read in that window can come back bit-slipped (0x80 ENBDM read as 0x40 BDMACT has
+        been seen on silicon). A halt is only reported when two consecutive reads agree and are
+        self-consistent (BDMACT cannot be set without ENBDM), so one bad read cannot be mistaken
+        for one.
+        """
+        first = await self.read_status()
+        if not (first.bdmact and first.enbdm):
+            return False
+        second = await self.read_status()
+        return second.bdmact and second.enbdm
+
+    async def wait_halted(self, timeout: float | None = None) -> bool:
+        """Poll until the running target halts. Returns :py:`False` if ``timeout`` expires first.
+
+        A missed ACK while polling is retried, since it is usually the same clock transient as a
+        corrupted read; only a sustained loss of the link is reported. That is what a STOP looks
+        like: it gates off the BDM clock, so the target answers nothing (not even SYNC) until an
+        interrupt wakes it. 10 ms per poll is well below human reaction time and costs one or two
+        USB round trips.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        lost_since = None
+        while deadline is None or loop.time() < deadline:
+            await asyncio.sleep(0.01)
+            try:
+                if await self.is_halted():
+                    return True
+                lost_since = None
+            except S12Error:
+                now = loop.time()
+                if lost_since is None:
+                    lost_since = now
+                elif now - lost_since > 1.0:
+                    raise S12Error(
+                        "target stopped responding while running; it has most likely executed "
+                        "STOP, which stops the BDM clock until an interrupt wakes it (use "
+                        "--skip-stop ADDRESS to step over the STOP instruction, or reset the "
+                        "target to regain control)")
+        return False
+
     # === Firmware commands (CPU registers and run control) ===
 
     async def _fw_read(self, opcode: int) -> int:
@@ -539,25 +587,13 @@ class DebugS12Interface(GDBRemote):
             "CCR": await self.read_ccr(),
         }
 
-    async def _apply_stop_inhibit(self):
-        """If configured, set the CCR STOP-disable bit so a STOP in the resumed code is a NOP.
-
-        A target that executes STOP can gate off the clocks the BDM runs on, so it stops
-        acknowledging and the debug link drops until the next reset. Forcing CCR.S before every
-        resume keeps run-control alive through a low-power idle loop. WAI does not have this problem
-        (its bus clock keeps running), so it is left to execute normally. The write lands in the
-        BDMCCR holding register, which the BDM copies into the CPU on GO/TRACE1.
-        """
-        if not self._inhibit_stop:
-            return
-        ccr = await self.read_ccr()
-        if not (ccr & CCR_S):
-            await self.write_ccr(ccr | CCR_S)
-
     async def go(self):
-        """Resume execution of the user program."""
+        """Resume execution of the user program.
+
+        This does not arm the DBG module; use :meth:`resume` to run with breakpoints and STOP
+        sites in effect.
+        """
         await self._require_active()
-        await self._apply_stop_inhibit()
         self._log("go")
         wait, ackn = self._wait(_DELAY_RUN)
         data = await self._exec(bytes([Command.Transmit.value, _FW.GO]) + wait, ackn)
@@ -565,9 +601,14 @@ class DebugS12Interface(GDBRemote):
             self._check_ack(data[0])
 
     async def step(self) -> dict[str, int]:
-        """Execute one instruction and return the CPU registers at the resulting PC."""
+        """Execute one instruction and return the CPU registers at the resulting PC.
+
+        A STOP site (see :meth:`set_stop_sites`) is stepped over without executing it, since
+        tracing a STOP would stop the BDM clock and drop the link.
+        """
         await self._require_active()
-        await self._apply_stop_inhibit()
+        if await self._skip_stop_at_pc():
+            return await self.read_registers()
         self._log("trace1")
         wait, ackn = self._wait(_DELAY_RUN)
         data = await self._exec(bytes([Command.Transmit.value, _FW.TRACE1]) + wait, ackn)
@@ -608,6 +649,7 @@ class DebugS12Interface(GDBRemote):
         if not self._has_reset:
             raise S12Error("no RESET pin was assigned; pass --reset to use target reset")
         self._log("reset into BDM")
+        self._dbg_loaded = None # reset clears the DBG module
         await self.set_bkgd(0)
         await self.set_reset(True)
         await asyncio.sleep(0.01)
@@ -630,20 +672,111 @@ class DebugS12Interface(GDBRemote):
         if not self._has_reset:
             raise S12Error("no RESET pin was assigned; pass --reset to use target reset")
         self._log("reset into user mode")
+        self._dbg_loaded = None # reset clears the DBG module
         await self.set_bkgd(None)
         await self.set_reset(True)
         await asyncio.sleep(0.01)
         await self.set_reset(False)
         await asyncio.sleep(0.01)
 
-    # === Hardware breakpoints (S12S DBG module) ===
+    # === Hardware breakpoints and STOP sites (S12S DBG module) ===
+    #
+    # A STOP instruction stops the clocks the BDM runs on, so once the target executes one the link
+    # is gone until an interrupt wakes it. Setting CCR.S (which turns STOP into a NOP) cannot
+    # prevent this: S is set out of reset, so firmware that uses STOP must clear it itself, and
+    # does so right before the STOP (the keylock firmware this was brought up on uses
+    # `ANDCC #$7F; STOP`). Instead a STOP site takes one DBG comparator, tagged on the STOP opcode,
+    # so the CPU halts into BDM before executing it; the host then moves PC past the two-byte
+    # instruction and resumes. To the program this looks like a STOP that was woken at once. The
+    # comparators left over are what GDB gets for hardware breakpoints.
+
+    def set_stop_sites(self, addresses: list[int]):
+        """Configure the STOP instructions to step over, as 18-bit global addresses.
+
+        Each site takes one of the three DBG comparators away from hardware breakpoints. Must be
+        called before any breakpoint is set.
+        """
+        sites = list(dict.fromkeys(addresses))
+        if len(sites) > _DBG_COMPARATORS:
+            raise S12Error(f"at most {_DBG_COMPARATORS} STOP sites can be skipped (one DBG "
+                           f"comparator each); got {len(sites)}")
+        if any(address is not None for address in self._gdb_breakpts):
+            raise S12Error("STOP sites must be configured before any breakpoint is set")
+        self._stop_sites = sites
+        self._gdb_breakpts = [None] * (_DBG_COMPARATORS - len(sites))
+
+    # Right around a STOP site the target firmware is switching its clock source (it drops to the
+    # oscillator before STOP and returns to the PLL on wake), and a word received in that window
+    # occasionally comes back slipped by one bit (seen on silicon: PC 0x9563 read as 0xCAB1, i.e.
+    # shifted right with an idle 1 entering at the top). The values the skip decision rests on are
+    # therefore read until two consecutive reads agree, and the PC write is read back.
+
+    async def _read_stable(self, read, what: str) -> int:
+        value = await read()
+        for _ in range(4):
+            again = await read()
+            if again == value:
+                return value
+            value = again
+        raise S12Error(f"repeated reads of {what} disagree; the BDM link is unreliable")
+
+    async def _write_pc_verified(self, value: int):
+        for _ in range(3):
+            await self.write_pc(value)
+            if await self.read_pc() == value:
+                return
+        raise S12Error(f"PC did not read back as {value:#06x}; the BDM link is unreliable")
+
+    async def _global_pc(self) -> tuple[int, int]:
+        """Return ``(local_pc, global_pc)`` for the halted CPU."""
+        pc = await self._read_stable(self.read_pc, "PC")
+        ppage = 0
+        if 0x8000 <= pc < 0xC000:
+            ppage = await self._read_stable(lambda: self.read_byte(PPAGE_addr), "PPAGE")
+        return pc, local_to_global(pc, ppage)
+
+    async def _skip_stop_at_pc(self) -> bool:
+        """If the halted CPU is at a STOP site, move PC past it and return :py:`True`.
+
+        A site that also carries a debugger breakpoint is not skipped, so the debugger sees it.
+        """
+        if not self._stop_sites:
+            return False
+        pc, global_pc = await self._global_pc()
+        self._log(f"halted at PC={pc:#06x} (global {global_pc:#07x})")
+        if global_pc not in self._stop_sites or global_pc in self._armed_breakpts:
+            return False
+        await self._write_pc_verified((pc + STOP_LENGTH) & 0xFFFF)
+        self.stops_skipped += 1
+        self._log(f"stepped over STOP at {global_pc:#07x} (#{self.stops_skipped})")
+        return True
+
+    async def resume(self):
+        """Arm the DBG module with the STOP sites and breakpoints, then resume the target."""
+        await self._dbg_program()
+        await self.go()
+
+    async def run_until_halt(self, timeout: float | None = None) -> bool:
+        """Resume, stepping over STOP sites, until the target halts for any other reason.
+
+        Returns :py:`False` if ``timeout`` (which restarts at each STOP site) expires first, leaving
+        the target running with the DBG module armed. On a halt the module is disarmed.
+        """
+        await self.resume()
+        while True:
+            if not await self.wait_halted(timeout):
+                return False
+            if not await self._skip_stop_at_pc():
+                await self._dbg_disarm()
+                return True
+            await self.resume()
 
     async def _dbg_disarm(self):
         """Clear the ARM bit so the comparator and control registers become writable again."""
         await self.write_byte(DBGC1_addr, 0x00)
 
     async def _breakpoint_globals(self) -> list[int | None]:
-        """The debugger breakpoints as global addresses, one per comparator slot.
+        """The debugger breakpoints as global addresses, one per remaining comparator slot.
 
         GDB's m68hc12 support works in the 16-bit local map, so a breakpoint below 0x10000 is a
         local address and is translated; the paged window is taken to mean the page currently in
@@ -660,19 +793,31 @@ class DebugS12Interface(GDBRemote):
         return result
 
     async def _dbg_program(self) -> bool:
-        """Load the configured breakpoints into the comparators and arm the module.
+        """Load the STOP sites and breakpoints into the comparators and arm the module.
 
         Each enabled comparator is set to tag the opcode at its (global) match address; a tag hit
         takes the single-state sequencer straight to its final state, which (with tracing
-        disabled) raises a breakpoint into BDM immediately. Returns whether any breakpoint is active. The module must
-        be disarmed before the comparator registers can be written, so this disarms first.
+        disabled) raises a breakpoint into BDM before that instruction executes. Returns whether any
+        comparator is active. The module must be disarmed before the comparator registers can be
+        written, so this disarms first.
+
+        A breakpoint hit only clears ARM; the comparators keep their contents. So when nothing has
+        changed since the last load, as on every resume past a STOP site, only DBGC1 is rewritten,
+        which keeps traffic down in the clock-switch window around a STOP.
         """
         breakpts = await self._breakpoint_globals()
+        self._armed_breakpts = [address for address in breakpts if address is not None]
+        comparators = tuple(self._stop_sites + breakpts)
+        any_enabled = any(address is not None for address in comparators)
+        if comparators == self._dbg_loaded:
+            await self.write_byte(DBGC1_addr,
+                DBGC1_ARM | DBGC1_BDM | DBGC1_DBGBRK if any_enabled else 0x00)
+            return any_enabled
+        self._dbg_loaded = None
         await self.write_byte(DBGC1_addr, 0x00)   # disarm; COMRV = 00
         await self.write_byte(DBGTCR_addr, 0x00)  # tracing off -> break immediately on final state
         await self.write_byte(DBGSCR_addr, 0x00)  # DBGSCR1: any match in State1 -> final state
-        any_enabled = False
-        for slot, address in enumerate(breakpts):
+        for slot, address in enumerate(comparators):
             await self.write_byte(DBGC1_addr, slot) # COMRV selects this comparator's window
             if address is None:
                 await self.write_byte(DBGACTL_addr, 0x00) # COMPE = 0: comparator disabled
@@ -681,8 +826,8 @@ class DebugS12Interface(GDBRemote):
                 await self.write_byte(DBGXAM_addr, (address >> 8) & 0xFF)
                 await self.write_byte(DBGXAL_addr, address & 0xFF)
                 await self.write_byte(DBGACTL_addr, DBGACTL_COMPE | DBGACTL_TAG)
-                any_enabled = True
         await self.write_byte(DBGC1_addr, 0x00)   # COMRV back to 00
+        self._dbg_loaded = comparators
         if any_enabled:
             await self.write_byte(DBGC1_addr, DBGC1_ARM | DBGC1_BDM | DBGC1_DBGBRK)
         return any_enabled
@@ -700,6 +845,7 @@ class DebugS12Interface(GDBRemote):
         session completes, so the caller resumes the target and waits for it to halt.
         """
         begin = until is None
+        self._dbg_loaded = None # the trace session reprograms DBGTCR and comparator A
         await self._dbg_disarm()
         await self.write_byte(DBGTCR_addr,
             DBGTCR_TSOURCE | (int(mode) << 2) | (DBGTCR_TALIGN if begin else 0))
@@ -718,13 +864,7 @@ class DebugS12Interface(GDBRemote):
 
     async def trace_wait(self, timeout: float = 5.0) -> bool:
         """Poll until the target halts (the trace session completed). Returns whether it did."""
-        loop = asyncio.get_event_loop()
-        deadline = loop.time() + timeout
-        while loop.time() < deadline:
-            if (await self.read_status()).bdmact:
-                return True
-            await asyncio.sleep(0.01)
-        return False
+        return await self.wait_halted(timeout)
 
     async def trace_count(self) -> tuple[bool, int]:
         """Return ``(buffer_full, line_count)`` from the trace count register."""
@@ -822,23 +962,23 @@ class DebugS12Interface(GDBRemote):
     async def target_continue(self):
         # The caller expects this to return only once the target has stopped again, and cancels it
         # if the debugger interrupts first. There is nothing to wait on but the BDM status, so this
-        # polls; 10 ms is well below human reaction time and costs one USB round trip.
-        await self._dbg_program()
-        await self.go()
+        # polls (see wait_halted). A halt on a STOP site is stepped over without involving GDB.
+        await self.resume()
         self._gdb_halted = False
         while True:
-            await asyncio.sleep(0.01)
-            if (await self.read_status()).bdmact:
-                await self._dbg_disarm()
-                self._gdb_halted = True
-                return
+            await self.wait_halted()
+            if not await self._skip_stop_at_pc():
+                break
+            await self.resume()
+        await self._dbg_disarm()
+        self._gdb_halted = True
 
     async def target_single_step(self):
         await self._dbg_disarm()
         await self.step()
 
     async def target_detach(self):
-        for slot in range(_DBG_COMPARATORS):
+        for slot in range(len(self._gdb_breakpts)):
             self._gdb_breakpts[slot] = None
         await self._dbg_disarm()
         if self._gdb_halted:
@@ -906,7 +1046,8 @@ class DebugS12Interface(GDBRemote):
             slot = self._gdb_breakpts.index(None)
         except ValueError:
             raise GDBRemoteError(
-                f"the DBG module has {_DBG_COMPARATORS} comparators, all already in use")
+                f"the DBG module has {_DBG_COMPARATORS} comparators, all already in use "
+                f"({len(self._stop_sites)} by --skip-stop)")
         self._gdb_breakpts[slot] = address
 
     async def target_clear_instr_breakpt(self, address: int, kind: int):
@@ -938,9 +1079,15 @@ class DebugS12Applet(GlasgowAppletV2):
     not enable the BDM, since that needs BKGD held low across the rising edge of RESET to enter
     special single-chip mode.
 
-    This applet covers run control (halt, resume, single step), CPU register access, and memory
-    read/write, including full 256 KB global-map reads through the BDM program page register.
-    Hardware breakpoints (the S12S DBG module) and flash programming are not yet implemented.
+    This applet covers run control (halt, resume, single step), CPU register access, memory
+    read/write (including full 256 KB global-map reads through the BDM program page register),
+    hardware breakpoints and execution trace through the S12S DBG module, and a GDB server. Flash
+    programming is not yet implemented.
+
+    A STOP instruction stops the BDM clock, so a program that idles in STOP drops the debug link.
+    Pass the global address of each such STOP with `--skip-stop`; the applet then halts on it and
+    steps over it, so the program behaves as if woken at once. Each site uses one of the three DBG
+    comparators that are otherwise available for breakpoints.
 
     Verified against the MC9S12P128 (S12SBDMV1). Other S12 derivatives with the same BDM block are
     expected to work; S12X/XGATE parts are not covered.
@@ -969,13 +1116,25 @@ class DebugS12Applet(GlasgowAppletV2):
         parser.add_argument(
             "--no-ack", default=False, action="store_true",
             help="use fixed delays instead of the hardware-handshake ACK pulse")
+        def stop_site(value):
+            address = int(value, 0)
+            if address >= 0x40000:
+                raise argparse.ArgumentTypeError(f"{value} is outside the 256 KB global map")
+            if address < 0x10000:
+                if 0x8000 <= address < 0xC000:
+                    raise argparse.ArgumentTypeError(
+                        f"{value} is in the paged window; give the 18-bit global address "
+                        f"((PPAGE << 14) | (address & 0x3FFF))")
+                address = local_to_global(address)
+            return address
         parser.add_argument(
-            "--inhibit-stop", default=False, action="store_true",
-            help="force CCR.S before resuming so the STOP instruction is a NOP; keeps run-control "
-                 "alive through a low-power idle loop that would otherwise drop the BDM link")
+            "--skip-stop", metavar="ADDRESS", type=stop_site, action="append", default=[],
+            help="halt on the STOP instruction at ADDRESS (global, or local outside the paged "
+                 "window) and step over it, so an idle loop cannot drop the BDM link; uses one DBG "
+                 "comparator, may be given up to three times")
 
     async def setup(self, args):
-        self.s12_iface._inhibit_stop = args.inhibit_stop
+        self.s12_iface.set_stop_sites(args.skip_stop)
         if args.reset_into_bdm:
             await self.s12_iface.reset_into_bdm()
         else:
@@ -1034,7 +1193,7 @@ class DebugS12Applet(GlasgowAppletV2):
 
         p_gdb = p_operation.add_parser(
             "gdb", help="start a GDB remote protocol server (hardware breakpoints via the DBG "
-                        "module; use gdb-multiarch set to m68hc12)")
+                        "module; connect with an m68hc11-elf-gdb, which selects m68hc12 itself)")
         ServerEndpoint.add_argument(p_gdb, "gdb_endpoint", default="tcp::1234")
 
         p_trace = p_operation.add_parser(
@@ -1076,8 +1235,27 @@ class DebugS12Applet(GlasgowAppletV2):
                                  self._format_registers(await iface.read_registers()))
 
             case "run":
-                await iface.go()
-                self.logger.info("target resumed")
+                if not args.skip_stop:
+                    await iface.go()
+                    self.logger.info("target resumed")
+                    return
+                # Stepping over a STOP needs the host, so stay attached until the target halts for
+                # some other reason or the user interrupts.
+                self.logger.info("target resumed; stepping over STOP at %s; press Ctrl-C to detach",
+                                 ", ".join(f"{address:#07x}" for address in args.skip_stop))
+                try:
+                    await iface.run_until_halt()
+                except asyncio.CancelledError:
+                    await iface._dbg_disarm()
+                    if await iface.is_halted():
+                        await iface._skip_stop_at_pc()
+                        await iface.go()
+                    self.logger.info("detached after stepping over %d STOP(s); the target will "
+                                     "drop the BDM link at its next STOP", iface.stops_skipped)
+                    raise
+                self.logger.info("halted at %s after stepping over %d STOP(s)",
+                                 self._format_registers(await iface.read_registers()),
+                                 iface.stops_skipped)
 
             case "step":
                 if not (await iface.read_status()).bdmact:
@@ -1117,6 +1295,9 @@ class DebugS12Applet(GlasgowAppletV2):
                     raise S12Error("target is running; use `halt` to stop it before tracing")
                 mode = {"normal": TraceMode.NORMAL, "loop1": TraceMode.LOOP1,
                         "pure-pc": TraceMode.PURE_PC}[args.mode]
+                if args.skip_stop:
+                    self.logger.warning("--skip-stop is not applied while tracing; the trace "
+                                        "session uses the DBG module itself")
                 await iface.trace_start(mode, until=args.until)
                 await iface.go()
                 if not await iface.trace_wait(args.timeout):
