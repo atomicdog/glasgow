@@ -238,6 +238,67 @@ class DebugHCS08AppletTestCase(GlasgowAppletV2TestCase, applet=DebugHCS08Applet)
         self._simulate(testbench)
         self.assertEqual(measured, [0])
 
+    # AwaitAck is a feature of the shared component (used by the S12 applet, not HCS08); it is
+    # exercised here because this is where the component's simulation harness lives.
+
+    def test_await_ack_ignores_transmit_residual_low(self):
+        """AwaitAck must wait out the command's residual low before timing the ACK pulse.
+
+        A command often ends in a logic 0, which the host holds low on BKGD as AwaitAck begins;
+        the target drives its real ACK pulse only after the line has returned high. The gateware
+        must not mistake the residual low for the ACK, or it reports success before the target
+        has executed the command.
+        """
+        seen = []
+
+        async def testbench(ctx, harness):
+            dut = harness.dut
+            # Residual low from the final (logic 0) command bit is already present, and has been
+            # for the whole command transmit, as AwaitAck starts: settle it through the input
+            # synchronizer before issuing the command.
+            ctx.set(harness.target_low, 1)
+            for _ in range(2 * DIVISOR):
+                await ctx.tick()
+            await _send(ctx, dut, [_Command.AwaitAck.value])
+            for _ in range(8 * DIVISOR):
+                await ctx.tick()
+            # The line settles high; only now may a real ACK be recognized.
+            ctx.set(harness.target_low, 0)
+            for _ in range(8 * DIVISOR):
+                await ctx.tick()
+            # The target drives the ACK: a low pulse, then release back high.
+            ctx.set(harness.target_low, 1)
+            for _ in range(16 * DIVISOR):
+                await ctx.tick()
+            ctx.set(harness.target_low, 0)
+            seen.extend(await _recv(ctx, dut, 1))
+
+        self._simulate(testbench)
+        self.assertEqual(seen, [1])
+
+    def test_await_ack_times_out_without_pulse(self):
+        """AwaitAck reports 0 when no ACK pulse follows, even after an initial residual low.
+
+        This is the regression guard for the false positive: the old code saw the residual low
+        and reported an ACK that never happened.
+        """
+        seen = []
+
+        async def testbench(ctx, harness):
+            dut = harness.dut
+            ctx.set(harness.target_low, 1)
+            for _ in range(2 * DIVISOR):
+                await ctx.tick()
+            await _send(ctx, dut, [_Command.AwaitAck.value])
+            for _ in range(8 * DIVISOR):
+                await ctx.tick()
+            # Line settles high and stays high: the target never drives an ACK.
+            ctx.set(harness.target_low, 0)
+            seen.extend(await _recv(ctx, dut, 1))
+
+        self._simulate(testbench)
+        self.assertEqual(seen, [0])
+
     def test_flash_divider(self):
         """FCDIV must be chosen so the FLASH clock lands within 150..200 kHz."""
         for bus_frequency in (1e6, 2e6, 4e6, 8e6, 10e6, 20e6):

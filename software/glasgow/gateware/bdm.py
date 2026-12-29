@@ -146,7 +146,7 @@ class BackgroundDebugComponent(wiring.Component):
                         with m.Case(Command.AwaitAck):
                             m.d.sync += ack_timer.eq(self._ack_timeout_cyc - 1)
                             m.d.sync += ack_seen.eq(0)
-                            m.next = "Ack Wait Low"
+                            m.next = "Ack Wait Idle"
 
             with m.State("Divisor Low"):
                 m.d.comb += self.i_stream.ready.eq(1)
@@ -234,6 +234,21 @@ class BackgroundDebugComponent(wiring.Component):
             # Wait for the target's hardware-handshake ACK pulse: a low pulse the target drives on
             # BKGD when it has executed the preceding command. BKGD is released so the target can
             # drive it; a timeout reports 0 so the host can fall back to fixed delays.
+            #
+            # First let the line settle high. The final bit of the preceding command may be a
+            # logic 0, which the host holds low into this state; the target drives the real ACK no
+            # earlier than 32 serial-clock cycles after the command, so the residual low must be
+            # skipped or it is mistaken for the ACK pulse (a false positive on every command whose
+            # last transmitted bit is 0).
+            with m.State("Ack Wait Idle"):
+                m.d.comb += bkgd_buffer.oe.eq(0)
+                with m.If(bkgd_i):
+                    m.next = "Ack Wait Low"
+                with m.Elif(ack_timer == 0):
+                    m.next = "Ack Result" # line stuck low: no clean ACK, report not seen
+                with m.Else():
+                    m.d.sync += ack_timer.eq(ack_timer - 1)
+
             with m.State("Ack Wait Low"):
                 m.d.comb += bkgd_buffer.oe.eq(0)
                 with m.If(~bkgd_i):
