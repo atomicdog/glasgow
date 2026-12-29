@@ -76,6 +76,13 @@ class GDBRemote(metaclass=ABCMeta):
     async def target_set_register(self, number: int, value: int):
         """Updates the value of one register, with the number GDB uses."""
 
+    def target_register_sizes(self) -> list[int] | None:
+        """Byte size of each register, in the order GDB expects them. Return ``None`` (the default)
+        when every register is ``target_word_size()`` bytes wide; override only for a target whose
+        registers are not all the same width, such as the mixed 16-/8-bit CPU12 register file.
+        """
+        return None
+
     @abstractmethod
     async def target_read_memory(self, address: int, length: int) -> bytes:
         """Reads system memory."""
@@ -216,6 +223,12 @@ class GDBRemote(metaclass=ABCMeta):
 
         word_size, byteorder = self.target_word_size(), self.target_endianness()
 
+        # Most targets have uniform-width registers (target_register_sizes() is None); a target with
+        # a mixed-width register file (e.g. CPU12) reports the per-register byte widths instead.
+        register_sizes = self.target_register_sizes()
+        def register_size(number):
+            return word_size if register_sizes is None else register_sizes[number]
+
         if self.__quirk_byteorder:
             # The GDB server protocol commands `gGpP` are specified as:
             #
@@ -353,29 +366,33 @@ class GDBRemote(metaclass=ABCMeta):
         # "Get all registers of the target."
         if command == b"g":
             response = bytearray()
-            for value in await self.target_get_registers():
-                response += value.to_bytes(word_size, byteorder)
+            for number, value in enumerate(await self.target_get_registers()):
+                response += value.to_bytes(register_size(number), byteorder)
             return response.hex().encode("ascii")
 
         # "Get specific register of the target."
         if command.startswith(b"p"):
             number = int(command[1:], 16)
             value  = await self.target_get_register(number)
-            return value.to_bytes(word_size, byteorder).hex().encode("ascii")
+            return value.to_bytes(register_size(number), byteorder).hex().encode("ascii")
 
         # "Set all registers of the target."
         if command.startswith(b"G"):
-            values = []
-            for start in range(len(command[1::word_size * 2])):
-                value = int(command[start:start + word_size * 2], 16).to_bytes(word_size, "big")
-                values.append(int.from_bytes(value, byteorder))
+            payload = bytes.fromhex(command[1:].decode("ascii"))
+            values, offset, number = [], 0, 0
+            while offset < len(payload):
+                size = register_size(number)
+                values.append(int.from_bytes(payload[offset:offset + size], byteorder))
+                offset += size
+                number += 1
             await self.target_set_registers(values)
+            return b"OK"
 
         # "Set specific register of the target."
         if command.startswith(b"P"):
             number, value = command[1:].split(b"=")
             number = int(number, 16)
-            value  = int.from_bytes(int(value, 16).to_bytes(word_size, "big"), byteorder)
+            value  = int.from_bytes(bytes.fromhex(value.decode("ascii")), byteorder)
             await self.target_set_register(number, value)
             return b"OK"
 
