@@ -469,6 +469,96 @@ class S12GDBTargetTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(packet, b"aabb1234ccdd3ff0c85e1234d80e")
 
 
+class S12BankedGDBTestCase(unittest.IsolatedAsyncioTestCase):
+    # With a banked (E_M68HC12_BANKS) executable GDB addresses page P offset O as
+    # 0x1000000 + (P << 14) + O, i.e. 0x1000000 + the global address; below 0x10000 is local.
+    def _wire(self, iface):
+        calls = []
+        async def read(address, length): calls.append(("local", address, length)); return b"L"
+        async def read_global(address, length):
+            calls.append(("global", address, length))
+            return b"G"
+        async def write(address, data): calls.append(("write", address, bytes(data)))
+        iface.read, iface.read_global, iface.write = read, read_global, write
+        return calls
+
+    async def test_banked_read_goes_global(self):
+        iface = _make_iface([])
+        calls = self._wire(iface)
+        self.assertEqual(await iface.target_read_memory(0x1025563, 4), b"G")
+        self.assertEqual(await iface.target_read_memory(0xC85E, 2), b"L")
+        self.assertEqual(calls, [("global", 0x25563, 4), ("local", 0xC85E, 2)])
+
+    async def test_out_of_map_reads_are_errors(self):
+        iface = _make_iface([])
+        self._wire(iface)
+        with self.assertRaises(GDBRemoteError):
+            await iface.target_read_memory(0x103FFFE, 4)  # runs off the 256 KB global map
+        with self.assertRaises(GDBRemoteError):
+            await iface.target_read_memory(0xFFFE, 4)     # runs off the 64 KB local map
+
+    async def test_banked_writes_only_reach_registers_and_ram(self):
+        iface = _make_iface([])
+        calls = self._wire(iface)
+        await iface.target_write_memory(0x1003F00, b"\x12")  # RAM, global = local
+        self.assertEqual(calls, [("write", 0x3F00, b"\x12")])
+        for address in (0x1025563, 0x1001000):  # flash; unimplemented (local 0x1000 is D-flash)
+            with self.assertRaises(GDBRemoteError):
+                await iface.target_write_memory(address, b"\x00")
+
+    async def test_banked_breakpoint_maps_to_global(self):
+        iface = _make_iface([])
+        await iface.target_set_instr_breakpt(0x1025563, 0)
+        self.assertEqual(await iface._breakpoint_globals(), [0x25563, None, None])
+
+    async def test_software_breakpoint_uses_a_comparator(self):
+        iface = _make_iface([])
+        await iface.target_set_software_breakpt(0x1025563, 0)
+        self.assertEqual(iface._gdb_breakpts, [0x1025563, None, None])
+        await iface.target_clear_software_breakpt(0x1025563, 0)
+        self.assertEqual(iface._gdb_breakpts, [None, None, None])
+
+
+class S12BankedELFTestCase(unittest.TestCase):
+    def test_banked_elf_layout(self):
+        import struct
+        from .banked_elf import regions, build_elf, BANKED_BASE
+        # A fake 128 KB part: each byte is its page number, so a window shows where it came from.
+        memory = {address: address >> 14 for address in range(0x20000, 0x40000)}
+        sections = regions(memory, 0x08, 0x0F)
+        elf = build_elf(sections, [("idle_stop", 0x1025563)], 0xC85E)
+
+        self.assertEqual(elf[:6], b"\x7fELF\x01\x02") # ELF32, big-endian
+        (e_type, e_machine, _, e_entry, _, e_shoff, e_flags, _, _, _, e_shentsize, e_shnum,
+         e_shstrndx) = struct.unpack_from(">HHIIIIIHHHHHH", elf, 16)
+        self.assertEqual((e_type, e_machine, e_entry), (2, 53, 0xC85E))
+        self.assertEqual(e_flags, 0x24) # E_M68HC12_BANKS | EF_M68HCS12_MACH
+
+        def section(index):
+            return struct.unpack_from(">IIIIIIIIII", elf, e_shoff + index * e_shentsize)
+        names = section(e_shstrndx)
+        def name(header):
+            start = names[4] + header[0]
+            return elf[start:elf.index(b"\0", start)].decode()
+        found = {name(section(i)): section(i) for i in range(1, e_shnum)}
+
+        # Unpaged windows: local 0x4000 is page 0x0D, local 0xC000 is page 0x0F.
+        for window, address, page in (("flash_4000", 0x4000, 0x0D), ("flash_c000", 0xC000, 0x0F)):
+            header = found["." + window]
+            self.assertEqual(header[3], address)
+            self.assertEqual(elf[header[4]], page)
+        # Every page sits at the banked base plus its global address.
+        for page in range(0x08, 0x10):
+            header = found[f".ppage_{page:02x}"]
+            self.assertEqual((header[3], header[5]), (BANKED_BASE + (page << 14), 0x4000))
+            self.assertEqual(elf[header[4]], page)
+        # The symbol lands in the page-09 section.
+        symtab = found[".symtab"]
+        _, value, _, _, _, shndx = struct.unpack_from(">IIIBBH", elf, symtab[4] + 16) # skip null
+        self.assertEqual(value, 0x1025563)
+        self.assertEqual(name(section(shndx)), ".ppage_09")
+
+
 class S12RunUntilHaltTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_spans_stop_sites(self):
         # A firmware idle loop re-enters STOP every few milliseconds; the timeout must still run

@@ -57,6 +57,13 @@ PPAGE_addr   = 0x0015 # program page index register (MC9S12P128RMV1 §3.3.2.3; G
 
 STOP_LENGTH = 2 # the CPU12 STOP instruction is the two-byte opcode 18 3E
 
+# GDB's m68hc12 support, when the executable is flagged E_M68HC12_BANKS, works in 32-bit addresses
+# and shows the 0x8000..0xBFFF window at page P as 0x1000000 + (P << 14) + offset -- that is, the
+# banked address of a paged location is this base plus its 18-bit global address. Addresses below
+# 0x10000 remain CPU local addresses (gdb/m68hc11-tdep.c, m68hc11_pseudo_register_read).
+GDB_BANKED_BASE = 0x1000000
+GLOBAL_SIZE     = 0x40000
+
 DBGC1_ARM      = 0x80
 DBGC1_TRIG     = 0x40
 DBGC1_BDM      = 0x10
@@ -782,14 +789,17 @@ class DebugS12Interface(GDBRemote):
     async def _breakpoint_globals(self) -> list[int | None]:
         """The debugger breakpoints as global addresses, one per remaining comparator slot.
 
-        GDB's m68hc12 support works in the 16-bit local map, so a breakpoint below 0x10000 is a
-        local address and is translated; the paged window is taken to mean the page currently in
-        PPAGE. An address of 0x10000 or more is already global.
+        A banked GDB address (see ``GDB_BANKED_BASE``) names its page and maps straight to the
+        global address. An address below 0x10000 is a CPU local address and is translated; the
+        paged window is then taken to mean the page currently in PPAGE. Anything else is already
+        global.
         """
         ppage = None
         result = []
         for address in self._gdb_breakpts:
-            if address is not None and address < 0x10000:
+            if address is not None and address >= GDB_BANKED_BASE:
+                address -= GDB_BANKED_BASE
+            elif address is not None and address < 0x10000:
                 if 0x8000 <= address < 0xC000 and ppage is None:
                     ppage = await self.read_byte(PPAGE_addr)
                 address = local_to_global(address, ppage or 0)
@@ -1035,12 +1045,34 @@ class DebugS12Interface(GDBRemote):
             case "ccr":  await self.write_ccr(value)
             case "page": await self.write_byte(PPAGE_addr, value & 0xFF)
 
+    @staticmethod
+    def _gdb_global_span(address: int, length: int) -> int | None:
+        """The global address of a banked GDB access, or :py:`None` for a local one."""
+        if address >= GDB_BANKED_BASE:
+            global_address = address - GDB_BANKED_BASE
+            if global_address + length > GLOBAL_SIZE:
+                raise GDBRemoteError(f"{address:#x}+{length:#x} is outside the 256 KB global map")
+            return global_address
+        if address + length > 0x10000:
+            raise GDBRemoteError(f"{address:#x}+{length:#x} is outside the 64 KB local map")
+        return None
+
     async def target_read_memory(self, address: int, length: int) -> bytes:
+        if (global_address := self._gdb_global_span(address, length)) is not None:
+            return await self.read_global(global_address, length)
         return await self.read(address, length)
 
     async def target_write_memory(self, address: int, data: bytes):
         # A debugger writing memory means a variable or scratch buffer, so this lands RAM writes;
         # it is deliberately not routed through any flash path, which would have to erase a page.
+        # Of the global map only the registers and RAM appear one to one in the local map; a banked
+        # write anywhere else is flash (or unimplemented) and is refused.
+        if (global_address := self._gdb_global_span(address, len(data))) is not None:
+            end = global_address + len(data)
+            if not (end <= 0x0400 or (global_address >= 0x2800 and end <= 0x4000)):
+                raise GDBRemoteError(f"{address:#x} is not registers or RAM, so it cannot be "
+                                     f"written here")
+            address = global_address
         await self.write(address, data)
 
     async def target_set_instr_breakpt(self, address: int, kind: int):
@@ -1058,13 +1090,15 @@ class DebugS12Interface(GDBRemote):
         if address in self._gdb_breakpts:
             self._gdb_breakpts[self._gdb_breakpts.index(address)] = None
 
+    # A software breakpoint would mean rewriting flash, and declining Z0 does not make GDB fall
+    # back to hardware breakpoints: it tries to write a BGND into memory instead, which fails. So
+    # plain `break` is served by a DBG comparator, exactly like `hbreak`.
+
     async def target_set_software_breakpt(self, address: int, kind: int):
-        # Software breakpoints would mean rewriting flash; decline so GDB falls back to the DBG
-        # comparators via the hardware-breakpoint packets.
-        raise NotImplementedError
+        await self.target_set_instr_breakpt(address, kind)
 
     async def target_clear_software_breakpt(self, address: int, kind: int):
-        raise NotImplementedError
+        await self.target_clear_instr_breakpt(address, kind)
 
 
 class DebugS12Applet(GlasgowAppletV2):
@@ -1092,6 +1126,14 @@ class DebugS12Applet(GlasgowAppletV2):
     Pass the global address of each such STOP with `--skip-stop`; the applet then halts on it and
     steps over it, so the program behaves as if woken at once. Each site uses one of the three DBG
     comparators that are otherwise available for breakpoints.
+
+    The GDB server understands GDB's banked m68hc12 addressing, in which paged flash at page P,
+    offset O is the address 0x1000000 + (P << 14) + O, so breakpoints and memory accesses can name
+    any page regardless of the current PPAGE. GDB only uses it for an ELF flagged for memory banks;
+    for a raw flash dump, make one with `python -m glasgow.applet.debug.hcs12.banked_elf` and load
+    it with `file` before `target remote`. Without one, addresses are 16-bit and the 0x8000..0xBFFF
+    window means whatever page is selected when the target resumes. Both `break` and `hbreak` use
+    the DBG comparators, since flash cannot be patched.
 
     Verified against the MC9S12P128 (S12SBDMV1). Other S12 derivatives with the same BDM block are
     expected to work; S12X/XGATE parts are not covered.
