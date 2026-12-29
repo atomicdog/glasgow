@@ -48,6 +48,7 @@ def _make_iface(responses, *, ack=True):
     iface._ack = ack
     iface._stop_sites = []
     iface.stops_skipped = 0
+    iface.resets_recovered = 0
     iface._gdb_halted = True
     iface._gdb_breakpts = [None] * _DBG_COMPARATORS
     iface._armed_breakpts = []
@@ -344,8 +345,76 @@ class S12HaltPollTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_wait_halted_retries_a_missed_ack(self):
         iface = _make_iface([])
         left = self._wire(iface, [0x80, S12Error("no ACK"), 0x40, 0xC0, 0xC0])
+        relinks = []
+        async def relink(): relinks.append(1); return "ok"
+        iface._relink = relink
         self.assertTrue(await iface.wait_halted(timeout=2.0))
         self.assertEqual(left, [])
+        self.assertEqual(relinks, [1]) # the missed ACK was followed by a SYNC
+
+    def _wire_relink(self, iface, *, sync_ok, status):
+        calls = []
+        async def sync():
+            calls.append("sync")
+            if not sync_ok:
+                raise S12Error("no SYNC")
+            return 8e6
+        async def ack_enable(): calls.append("ack")
+        async def read_status(): return BDMStatus(status)
+        iface.sync, iface.ack_enable, iface.read_status = sync, ack_enable, read_status
+        return calls
+
+    async def test_relink_classifies(self):
+        # Not even SYNC answers: the BDM clock is stopped (STOP, or no power).
+        iface = _make_iface([])
+        self._wire_relink(iface, sync_ok=False, status=0x80)
+        self.assertEqual(await iface._relink(), "lost")
+        # Answers with ENBDM still set: only the timing/handshake needed restoring.
+        iface = _make_iface([])
+        calls = self._wire_relink(iface, sync_ok=True, status=0x80)
+        self.assertEqual(await iface._relink(), "ok")
+        self.assertEqual(calls, ["sync", "ack"])
+        # Answers with ENBDM clear: the target reset, which also cleared the DBG module.
+        iface = _make_iface([])
+        iface._dbg_loaded = (0x25563, None, None)
+        self._wire_relink(iface, sync_ok=True, status=0x00)
+        self.assertEqual(await iface._relink(), "reset")
+        self.assertIsNone(iface._dbg_loaded)
+
+    def _wire_reset(self, iface):
+        calls = []
+        state = {"reset": True}
+        async def is_halted():
+            if state["reset"]:
+                raise S12Error("no ACK")
+            return True
+        async def relink(): calls.append("relink"); return "reset"
+        async def enable_bdm(): calls.append("halt")
+        async def resume(): calls.append("resume"); state["reset"] = False
+        iface.is_halted, iface._relink = is_halted, relink
+        iface.enable_bdm, iface.resume = enable_bdm, resume
+        return calls
+
+    async def test_wait_halted_rearms_after_reset(self):
+        iface = _make_iface([])
+        calls = self._wire_reset(iface)
+        self.assertTrue(await iface.wait_halted(timeout=2.0, rearm=True))
+        self.assertEqual(calls, ["relink", "halt", "resume"])
+        self.assertEqual(iface.resets_recovered, 1)
+
+    async def test_wait_halted_reports_reset_without_rearm(self):
+        iface = _make_iface([])
+        self._wire_reset(iface)
+        with self.assertRaisesRegex(S12Error, "reset"):
+            await iface.wait_halted(timeout=2.0)
+
+    async def test_wait_halted_reports_a_dead_link(self):
+        iface = _make_iface([])
+        async def is_halted(): raise S12Error("no ACK")
+        async def relink(): return "lost"
+        iface.is_halted, iface._relink = is_halted, relink
+        with self.assertRaisesRegex(S12Error, "does not answer SYNC"):
+            await iface.wait_halted(timeout=5.0)
 
 
 class S12TraceDecodeTestCase(unittest.TestCase):
@@ -565,7 +634,7 @@ class S12RunUntilHaltTestCase(unittest.IsolatedAsyncioTestCase):
         # out rather than restart at each stepped-over STOP.
         iface = _make_iface([])
         async def resume(): pass
-        async def wait_halted(timeout=None):
+        async def wait_halted(timeout=None, *, rearm=False):
             # Like the real poll: yields, and reports no halt once the time left is used up.
             await asyncio.sleep(0.001)
             return timeout is None or timeout > 0

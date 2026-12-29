@@ -255,6 +255,7 @@ class DebugS12Interface(GDBRemote):
         self._ack = True # use the hardware handshake unless ack_disable() is called
         self._stop_sites: list[int] = [] # global addresses of STOP instructions to step over
         self.stops_skipped = 0           # how many times a STOP site has been stepped over
+        self.resets_recovered = 0        # how many target resets a run has re-armed after
 
         # GDB server state; see the "GDB remote protocol" section below.
         self._gdb_halted   = True
@@ -493,14 +494,36 @@ class DebugS12Interface(GDBRemote):
         second = await self.read_status()
         return second.bdmact and second.enbdm
 
-    async def wait_halted(self, timeout: float | None = None) -> bool:
+    async def _relink(self) -> str:
+        """Re-establish the link after a missed ACK, and say what had happened to it.
+
+        ``"lost"``: SYNC goes unanswered, so the BDM clock is stopped -- the target executed STOP
+        or lost power. ``"reset"``: the target answers but ENBDM is clear, which only a reset does
+        (a reset also disarms the DBG module and turns the ACK handshake off; waking from STOP turns
+        the handshake off too, but leaves ENBDM alone). ``"ok"``: the link only needed retiming.
+        """
+        try:
+            await self.sync()
+        except S12Error:
+            return "lost"
+        if self._ack:
+            await self.ack_enable()
+        if (await self.read_status()).enbdm:
+            return "ok"
+        self._dbg_loaded = None
+        return "reset"
+
+    async def wait_halted(self, timeout: float | None = None, *, rearm: bool = False) -> bool:
         """Poll until the running target halts. Returns :py:`False` if ``timeout`` expires first.
 
-        A missed ACK while polling is retried, since it is usually the same clock transient as a
-        corrupted read; only a sustained loss of the link is reported. That is what a STOP looks
-        like: it gates off the BDM clock, so the target answers nothing (not even SYNC) until an
-        interrupt wakes it. 10 ms per poll is well below human reaction time and costs one or two
-        USB round trips.
+        A missed ACK is followed at once by a SYNC to find out why (see :meth:`_relink`). A link
+        that only needed retiming is simply polled again. A target that has reset is, with
+        ``rearm``, halted and resumed with the STOP sites and breakpoints armed again before its
+        program gets far -- the keylock firmware this was brought up on reaches its STOP 0.55 s
+        after a reset, and without its STOP site armed it would go dark -- and is otherwise
+        reported. Only a sustained silence, where not even SYNC is answered, ends the wait with an
+        error. 10 ms per poll is well below human reaction time and costs one or two USB round
+        trips.
         """
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
@@ -511,16 +534,35 @@ class DebugS12Interface(GDBRemote):
                 if await self.is_halted():
                     return True
                 lost_since = None
+                continue
             except S12Error:
+                pass
+            try:
+                state = await self._relink()
+            except S12Error:
+                state = "lost"
+            if state == "reset":
+                if not rearm:
+                    raise S12Error("target reset while running")
+                self.resets_recovered += 1
+                self._logger.warning("target reset while running; halting it and re-arming "
+                                     "STOP sites and breakpoints (reset #%d)",
+                                     self.resets_recovered)
+                await self.enable_bdm()
+                await self.resume()
+                lost_since = None
+            elif state == "ok":
+                lost_since = None
+            else:
                 now = loop.time()
                 if lost_since is None:
                     lost_since = now
                 elif now - lost_since > 1.0:
                     raise S12Error(
-                        "target stopped responding while running; it has most likely executed "
-                        "STOP, which stops the BDM clock until an interrupt wakes it (use "
-                        "--skip-stop ADDRESS to step over the STOP instruction, or reset the "
-                        "target to regain control)")
+                        "target stopped responding while running and does not answer SYNC, so "
+                        "its BDM clock is stopped: it has executed STOP (use --skip-stop ADDRESS "
+                        "to step over the STOP instruction) or lost power; reset the target to "
+                        "regain control")
         return False
 
     # === Firmware commands (CPU registers and run control) ===
@@ -775,7 +817,7 @@ class DebugS12Interface(GDBRemote):
         await self.resume()
         while True:
             remaining = None if deadline is None else max(0.0, deadline - loop.time())
-            if not await self.wait_halted(remaining):
+            if not await self.wait_halted(remaining, rearm=True):
                 return False
             if not await self._skip_stop_at_pc():
                 await self._dbg_disarm()
@@ -980,7 +1022,7 @@ class DebugS12Interface(GDBRemote):
         await self.resume()
         self._gdb_halted = False
         while True:
-            await self.wait_halted()
+            await self.wait_halted(rearm=True)
             if not await self._skip_stop_at_pc():
                 break
             await self.resume()
@@ -1125,7 +1167,10 @@ class DebugS12Applet(GlasgowAppletV2):
     A STOP instruction stops the BDM clock, so a program that idles in STOP drops the debug link.
     Pass the global address of each such STOP with `--skip-stop`; the applet then halts on it and
     steps over it, so the program behaves as if woken at once. Each site uses one of the three DBG
-    comparators that are otherwise available for breakpoints.
+    comparators that are otherwise available for breakpoints. A target reset while running (from a
+    watchdog, a brown-out or the reset line) clears the DBG module; the `run` and `gdb` operations
+    notice it at once, halt the target and re-arm the STOP sites and breakpoints before the program
+    gets far, then let it run on from its reset vector.
 
     The GDB server understands GDB's banked m68hc12 addressing, in which paged flash at page P,
     offset O is the address 0x1000000 + (P << 14) + O, so breakpoints and memory accesses can name
@@ -1296,12 +1341,13 @@ class DebugS12Applet(GlasgowAppletV2):
                     if await iface.is_halted():
                         await iface._skip_stop_at_pc()
                         await iface.go()
-                    self.logger.info("detached after stepping over %d STOP(s); the target will "
-                                     "drop the BDM link at its next STOP", iface.stops_skipped)
+                    self.logger.info("detached after stepping over %d STOP(s) and %d target "
+                                     "reset(s); the target will drop the BDM link at its next "
+                                     "STOP", iface.stops_skipped, iface.resets_recovered)
                     raise
-                self.logger.info("halted at %s after stepping over %d STOP(s)",
-                                 self._format_registers(await iface.read_registers()),
-                                 iface.stops_skipped)
+                self.logger.info("halted at %s after stepping over %d STOP(s) and %d target "
+                                 "reset(s)", self._format_registers(await iface.read_registers()),
+                                 iface.stops_skipped, iface.resets_recovered)
 
             case "step":
                 if not (await iface.read_status()).bdmact:
