@@ -17,7 +17,6 @@
 
 import struct
 import asyncio
-import logging
 import argparse
 import enum as py_enum
 
@@ -199,10 +198,11 @@ class _FW(py_enum.IntEnum):
 
 
 class DebugS12Interface(GDBRemote):
-    def __init__(self, logger: logging.Logger, assembly: AbstractAssembly, *,
+    def __init__(self, logger: glasgow_logging.Logger, assembly: AbstractAssembly, *,
                  bkgd: GlasgowPin, reset: GlasgowPin | None = None):
         self._logger = logger
-        self._level  = logging.DEBUG if self._logger.name == __name__ else glasgow_logging.TRACE
+        self._level  = glasgow_logging.DEBUG if self._logger.name == __name__ \
+            else glasgow_logging.TRACE
 
         # BKGD has an on-chip pullup on the target, but holding it high here too keeps the line
         # defined when no target is attached.
@@ -816,7 +816,7 @@ class DebugS12Interface(GDBRemote):
 
 
 class DebugS12Applet(GlasgowAppletV2):
-    logger = logging.getLogger(__name__)
+    logger = glasgow_logging.getLogger(__name__)
     help = "debug NXP S12 (CPU12) MCUs via S12SBDM"
     description = """
     Debug S12/S12P (CPU12) microcontrollers through the single-wire background debug mode (BDM)
