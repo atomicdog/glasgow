@@ -759,12 +759,16 @@ class DebugS12Interface(GDBRemote):
     async def run_until_halt(self, timeout: float | None = None) -> bool:
         """Resume, stepping over STOP sites, until the target halts for any other reason.
 
-        Returns :py:`False` if ``timeout`` (which restarts at each STOP site) expires first, leaving
-        the target running with the DBG module armed. On a halt the module is disarmed.
+        Returns :py:`False` if ``timeout`` expires first, leaving the target running with the DBG
+        module armed. The timeout covers the whole run, STOP sites included. On a halt the module
+        is disarmed.
         """
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
         await self.resume()
         while True:
-            if not await self.wait_halted(timeout):
+            remaining = None if deadline is None else max(0.0, deadline - loop.time())
+            if not await self.wait_halted(remaining):
                 return False
             if not await self._skip_stop_at_pc():
                 await self._dbg_disarm()

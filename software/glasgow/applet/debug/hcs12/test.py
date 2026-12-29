@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 import logging as py_logging
 
@@ -466,3 +467,18 @@ class S12GDBTargetTestCase(unittest.IsolatedAsyncioTestCase):
         iface._GDBRemote__error_strings = None
         packet = await iface._gdb_process(b"g", None)
         self.assertEqual(packet, b"aabb1234ccdd3ff0c85e1234d80e")
+
+
+class S12RunUntilHaltTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_timeout_spans_stop_sites(self):
+        # A firmware idle loop re-enters STOP every few milliseconds; the timeout must still run
+        # out rather than restart at each stepped-over STOP.
+        iface = _make_iface([])
+        async def resume(): pass
+        async def wait_halted(timeout=None):
+            # Like the real poll: yields, and reports no halt once the time left is used up.
+            await asyncio.sleep(0.001)
+            return timeout is None or timeout > 0
+        async def skip(): return True # always halted on a STOP site
+        iface.resume, iface.wait_halted, iface._skip_stop_at_pc = resume, wait_halted, skip
+        self.assertFalse(await asyncio.wait_for(iface.run_until_halt(timeout=0.05), 2.0))
