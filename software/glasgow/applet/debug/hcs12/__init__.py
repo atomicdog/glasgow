@@ -1476,6 +1476,9 @@ class DebugS12Applet(GlasgowAppletV2):
             "halt", help="enable BDM and halt the target")
         p_operation.add_parser(
             "run", help="resume execution of the user program")
+        p_operation.add_parser(
+            "reset-user", help="reset the target into the normal user program (BKGD released, so "
+                               "BDM stays inactive and ENBDM clear; requires --reset)")
 
         p_step = p_operation.add_parser(
             "step", help="execute one instruction at a time, reporting registers after each")
@@ -1581,6 +1584,14 @@ class DebugS12Applet(GlasgowAppletV2):
                 await iface.enable_bdm()
                 self.logger.info("halted at %s",
                                  self._format_registers(await iface.read_registers()))
+
+            case "reset-user":
+                # Normal single-chip reset with BKGD released, so the user program boots with BDM
+                # inactive and ENBDM clear. As long as nothing issues a BDM command afterward, the
+                # part stays out of debug mode -- needed to run code (e.g. a BGND in a guarded
+                # range) that would otherwise halt into active BDM.
+                await iface.reset_into_user()
+                self.logger.info("target reset into user mode; BDM is inactive (ENBDM clear)")
 
             case "run":
                 if not args.skip_stop:

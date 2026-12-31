@@ -1029,6 +1029,20 @@ class S12FlashOperationTestCase(unittest.IsolatedAsyncioTestCase):
                          ["halt", ("prepare", None), ("erase", 0x0400, 0x200)])
 
 
+class S12ResetUserTestCase(unittest.IsolatedAsyncioTestCase):
+    # The reset-user op brings the part up in normal mode (BKGD released, ENBDM clear) so code that
+    # would halt into active BDM under a debugger -- a BGND in a guarded range -- runs as normal.
+    async def test_reset_user_calls_reset_into_user(self):
+        calls = []
+        class Iface:
+            async def reset_into_user(self): calls.append("reset_into_user")
+        applet = object.__new__(DebugS12Applet)
+        applet.s12_iface = Iface()
+        applet.logger = py_logging.getLogger("test.s12.op")
+        await applet.run(argparse.Namespace(operation="reset-user"))
+        self.assertEqual(calls, ["reset_into_user"])
+
+
 class S12RunUntilHaltTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_spans_stop_sites(self):
         # A firmware idle loop re-enters STOP every few milliseconds; the timeout must still run
