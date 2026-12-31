@@ -391,6 +391,21 @@ class S12StopSiteTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await iface._skip_stop_at_pc())
         self.assertEqual(written, [])
 
+    async def test_step_skips_a_stop_site_the_debugger_breaks_on(self):
+        # GDB steps off a breakpoint before resuming from it. On a STOP site that step must still
+        # skip the STOP, since tracing it would stop the BDM clock; the breakpoint only decides
+        # whether a halt there is reported.
+        iface = _make_iface([]) # any BDM command, such as TRACE1, fails the test
+        iface.set_stop_sites([0x25563])
+        iface._armed_breakpts = [0x25563]
+        written = self._wire(iface, pc=0x9563, ppage=0x09)
+        async def require_active(): pass
+        async def read_registers(): return {"PC": 0x9565}
+        iface._require_active, iface.read_registers = require_active, read_registers
+        self.assertEqual((await iface.step())["PC"], 0x9565)
+        self.assertEqual(written, [0x9565])
+        self.assertEqual(iface.stops_skipped, 1)
+
 
 class S12HaltPollTestCase(unittest.IsolatedAsyncioTestCase):
     # During the firmware's PLL relock a status read has come back bit-slipped on silicon (0x80

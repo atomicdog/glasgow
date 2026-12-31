@@ -679,7 +679,7 @@ class DebugS12Interface(GDBRemote):
         tracing a STOP would stop the BDM clock and drop the link.
         """
         await self._require_active()
-        if await self._skip_stop_at_pc():
+        if await self._skip_stop_at_pc(report_breakpoints=False):
             return await self.read_registers()
         self._log("trace1")
         wait, ackn = self._wait(_DELAY_RUN)
@@ -807,16 +807,21 @@ class DebugS12Interface(GDBRemote):
             ppage = await self._read_stable(lambda: self.read_byte(PPAGE_addr), "PPAGE")
         return pc, local_to_global(pc, ppage)
 
-    async def _skip_stop_at_pc(self) -> bool:
+    async def _skip_stop_at_pc(self, *, report_breakpoints: bool = True) -> bool:
         """If the halted CPU is at a STOP site, move PC past it and return :py:`True`.
 
-        A site that also carries a debugger breakpoint is not skipped, so the debugger sees it.
+        With ``report_breakpoints``, a site that also carries a debugger breakpoint is not skipped,
+        so that a halt there reaches the debugger. A single step passes :py:`False`: it has to move
+        past the STOP either way, and executing it would stop the BDM clock. (A debugger steps off
+        a breakpoint before resuming from it, so this is the step that follows such a halt.)
         """
         if not self._stop_sites:
             return False
         pc, global_pc = await self._global_pc()
         self._log(f"halted at PC={pc:#06x} (global {global_pc:#07x})")
-        if global_pc not in self._stop_sites or global_pc in self._armed_breakpts:
+        if global_pc not in self._stop_sites:
+            return False
+        if report_breakpoints and global_pc in self._armed_breakpts:
             return False
         await self._write_pc_verified((pc + STOP_LENGTH) & 0xFFFF)
         self.stops_skipped += 1
