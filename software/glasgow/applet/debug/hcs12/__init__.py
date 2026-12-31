@@ -249,6 +249,7 @@ class DebugS12Interface(GDBRemote):
         component = assembly.add_submodule(
             BackgroundDebugComponent(ports, sys_clk_period=assembly.sys_clk_period))
         self._pipe = assembly.add_inout_pipe(component.o_stream, component.i_stream)
+        self._link_lock = asyncio.Lock() # one BDM transaction on the pipe at a time; see _exec
         self._sys_clk_period = assembly.sys_clk_period
         self._has_reset = reset is not None
         self._divisor = None
@@ -276,11 +277,32 @@ class DebugS12Interface(GDBRemote):
     # === Link layer ===
 
     async def _exec(self, seq: bytes, recv_len: int) -> bytes:
-        await self._pipe.send(seq)
-        await self._pipe.flush()
-        if recv_len == 0:
-            return b""
-        return bytes(await self._pipe.recv(recv_len))
+        # A sequence and its reply are one transaction. Once the sequence is sent, its reply arrives
+        # whether or not anything still waits for it, and left in the pipe it would be taken for the
+        # reply to the next sequence, shifting every reply after it. A cancellation (a debugger
+        # interrupt or disconnect, Ctrl-C) is therefore held until the transaction in progress has
+        # finished, and the lock keeps a transaction issued meanwhile from overlapping it. The wait
+        # is bounded: the gateware answers every sequence within its ACK timeout.
+        transaction = asyncio.ensure_future(self._transact(seq, recv_len))
+        try:
+            return await asyncio.shield(transaction)
+        except asyncio.CancelledError:
+            while not transaction.done():
+                try:
+                    await asyncio.wait([transaction])
+                except asyncio.CancelledError:
+                    pass
+            if not transaction.cancelled():
+                transaction.exception() # retrieved, so a failure is not reported as unhandled
+            raise
+
+    async def _transact(self, seq: bytes, recv_len: int) -> bytes:
+        async with self._link_lock:
+            await self._pipe.send(seq)
+            await self._pipe.flush()
+            if recv_len == 0:
+                return b""
+            return bytes(await self._pipe.recv(recv_len))
 
     def _wait(self, cycles: int) -> tuple[bytes, int]:
         """Encode the per-command completion wait, returning its ops and response-byte count."""

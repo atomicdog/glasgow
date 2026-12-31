@@ -44,6 +44,7 @@ def _make_iface(responses, *, ack=True):
     iface._level = py_logging.DEBUG
     iface._pipe = _StubPipe(responses)
     iface._sys_clk_period = 1 / 48e6
+    iface._link_lock = asyncio.Lock()
     iface._divisor = 4
     iface._has_reset = True
     iface._ack = ack
@@ -135,6 +136,77 @@ def _wb(reg, value):
     word = (value << 8) | 0xFF if (reg & 1) == 0 else 0xFF00 | value
     return bytes([0x02, _HW.WRITE_BYTE, 0x02, (reg >> 8) & 0xFF, 0x02, reg & 0xFF,
                   0x02, (word >> 8) & 0xFF, 0x02, word & 0xFF, 0x07])
+
+
+class _DelayedPipe:
+    """A pipe whose replies arrive a little after each request is flushed, as they do over USB.
+
+    It carries one transaction at a time, as the BDM link does: starting a request while an earlier
+    reply is still unread is an error, since that reply would then be taken for the new one's.
+    """
+
+    def __init__(self, replies, *, delay=0.02):
+        self._replies = list(replies)
+        self._delay = delay
+        self._buffer = bytearray()
+        self._unread = 0 # bytes of replies requested but not yet read
+        self._arrived = asyncio.Event()
+        self._arrivals = set()
+
+    async def send(self, data):
+        assert self._unread == 0, \
+            f"request sent while {self._unread} byte(s) of an earlier reply are unread"
+
+    async def flush(self):
+        reply = self._replies.pop(0)
+        self._unread += len(reply)
+        async def arrive():
+            await asyncio.sleep(self._delay)
+            self._buffer += reply
+            self._arrived.set()
+        task = asyncio.create_task(arrive())
+        self._arrivals.add(task)
+        task.add_done_callback(self._arrivals.discard)
+
+    async def recv(self, length):
+        while len(self._buffer) < length:
+            self._arrived.clear()
+            await self._arrived.wait()
+        data = bytes(self._buffer[:length])
+        del self._buffer[:length]
+        self._unread -= length
+        return data
+
+
+class S12LinkCancellationTestCase(unittest.IsolatedAsyncioTestCase):
+    # A debugger interrupt or disconnect cancels the run-control loop wherever it is, and while it
+    # steps over STOP sites that is inside a BDM transaction about half the time. A reply left in
+    # flight would be read as the reply to the next command, shifting every one after it.
+
+    _STATUS = bytes([0x01, 0x00, 0xC0]) # ACK, then BDMSTS 0xC0 in the low (odd-address) half
+    _PC     = bytes([0x01, 0x12, 0x34]) # ACK, then PC 0x1234
+
+    async def test_cancelled_transaction_keeps_replies_in_step(self):
+        iface = _make_iface([])
+        iface._pipe = _DelayedPipe([self._STATUS, self._PC])
+        task = asyncio.create_task(iface.read_status())
+        await asyncio.sleep(0.005) # request sent, reply still in flight
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(await iface.read_pc(), 0x1234)
+
+    async def test_next_transaction_waits_for_a_cancelled_one(self):
+        # A new debugger session can issue its first command while the abandoned one is still
+        # finishing its transaction; the new command must wait its turn.
+        iface = _make_iface([])
+        iface._pipe = _DelayedPipe([self._STATUS, self._PC])
+        task = asyncio.create_task(iface.read_status())
+        await asyncio.sleep(0.005)
+        task.cancel()
+        self.assertEqual(await iface.read_pc(), 0x1234)
+        with self.assertRaises(asyncio.CancelledError):
+            await task
 
 
 class S12BreakpointTestCase(unittest.IsolatedAsyncioTestCase):
