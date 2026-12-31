@@ -291,7 +291,8 @@ class DebugS12Interface(GDBRemote):
     def _check_ack(self, byte: int):
         if not byte:
             raise S12Error("no ACK pulse from target within the timeout; the command may not have "
-                           "completed (try --no-ack to use fixed delays instead)")
+                           "completed (the target may be in STOP or WAIT mode, have reset, or have "
+                           "lost power)")
 
     async def sync(self) -> float:
         """Determine the target BDM communication speed.
@@ -1206,7 +1207,8 @@ class DebugS12Applet(GlasgowAppletV2):
             help="reset the target into active background mode on startup (requires --reset)")
         parser.add_argument(
             "--no-ack", default=False, action="store_true",
-            help="use fixed delays instead of the hardware-handshake ACK pulse")
+            help="use fixed delays instead of the hardware-handshake ACK pulse (not with "
+                 "--skip-stop, `gdb` or `trace`, which need the handshake to see a halt)")
         def stop_site(value):
             address = int(value, 0)
             if address >= 0x40000:
@@ -1225,6 +1227,20 @@ class DebugS12Applet(GlasgowAppletV2):
                  "comparator, may be given up to three times")
 
     async def setup(self, args):
+        # Waiting for a halt relies on the handshake. Without it, a command the target does not
+        # answer reads as all ones (BKGD idles high), and a BDMSTS of 0xFF has ENBDM and BDMACT
+        # set, so the poll would report a halt at once; and there is no missed ACK left to notice a
+        # STOP or a reset by. Refuse the combinations that wait, before touching the target.
+        if args.no_ack:
+            if args.skip_stop:
+                raise S12Error("--no-ack cannot be used with --skip-stop: stepping over a STOP "
+                               "means waiting for the target to halt, which needs the ACK "
+                               "handshake to tell a halt from no answer")
+            # `operation` is a run argument, absent under `script` and `repl`.
+            if (operation := getattr(args, "operation", None)) in ("gdb", "trace"):
+                raise S12Error(f"--no-ack cannot be used with `{operation}`: it waits for the "
+                               f"target to halt, which needs the ACK handshake to tell a halt "
+                               f"from no answer")
         self.s12_iface.set_stop_sites(args.skip_stop)
         if args.reset_into_bdm:
             await self.s12_iface.reset_into_bdm()

@@ -1,4 +1,5 @@
 import asyncio
+import argparse
 import unittest
 import logging as py_logging
 
@@ -104,8 +105,10 @@ class S12ProtocolTestCase(unittest.IsolatedAsyncioTestCase):
 
     async def test_ack_timeout_raises(self):
         iface = _make_iface([bytes([0x00, 0x00, 0x00])])
-        with self.assertRaises(S12Error):
+        with self.assertRaises(S12Error) as caught:
             await iface.read_byte(0x3000)
+        # Fixed delays read all ones on the MC9S12P128, so they are no remedy to suggest.
+        self.assertNotIn("--no-ack", str(caught.exception))
 
     async def test_read_global_paging(self):
         # read_global saves BDMPPR, selects page 0x08 for global 0x020000, reads the window, and
@@ -626,6 +629,43 @@ class S12BankedELFTestCase(unittest.TestCase):
         _, value, _, _, _, shndx = struct.unpack_from(">IIIBBH", elf, symtab[4] + 16) # skip null
         self.assertEqual(value, 0x1025563)
         self.assertEqual(name(section(shndx)), ".ppage_09")
+
+
+class S12NoAckSetupTestCase(unittest.IsolatedAsyncioTestCase):
+    # Without the handshake an unanswered status read is 0xFF, which looks halted, so the operations
+    # that wait for a halt refuse --no-ack before touching the target.
+
+    def _applet(self):
+        applet = object.__new__(DebugS12Applet)
+        applet.s12_iface = None # any use of the interface would fail the test
+        return applet
+
+    async def test_refused_with_skip_stop(self):
+        args = argparse.Namespace(no_ack=True, skip_stop=[0x25563], reset_into_bdm=True,
+                                  operation="run")
+        with self.assertRaisesRegex(S12Error, "--skip-stop"):
+            await self._applet().setup(args)
+
+    async def test_refused_with_waiting_operations(self):
+        for operation in ("gdb", "trace"):
+            with self.subTest(operation=operation):
+                args = argparse.Namespace(no_ack=True, skip_stop=[], reset_into_bdm=False,
+                                          operation=operation)
+                with self.assertRaisesRegex(S12Error, f"`{operation}`"):
+                    await self._applet().setup(args)
+
+    async def test_allowed_elsewhere(self):
+        calls = []
+        class Iface:
+            def set_stop_sites(self, sites): calls.append(("stop_sites", sites))
+            async def sync(self): calls.append("sync")
+            async def ack_disable(self): calls.append("ack_disable")
+        applet = object.__new__(DebugS12Applet)
+        applet.s12_iface = Iface()
+        # A script or repl session has no `operation` at all.
+        args = argparse.Namespace(no_ack=True, skip_stop=[], reset_into_bdm=False)
+        await applet.setup(args)
+        self.assertEqual(calls, [("stop_sites", []), "sync", "ack_disable"])
 
 
 class S12RunUntilHaltTestCase(unittest.IsolatedAsyncioTestCase):
