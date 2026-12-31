@@ -2,7 +2,7 @@
 # Document Number: MC9S12P128RMV1
 #   Chapter 5  Background Debug Module (S12SBDMV1)
 #   Chapter 6  S12S Debug Module (S12SDBGV2)   -- hardware breakpoints and trace
-#   Chapter 13 128 KByte Flash Module (S12FTMRC128K1V1) -- program/erase, not yet implemented
+#   Chapter 13 128 KByte Flash Module (S12FTMRC128K1V1) -- D-flash program/erase
 #
 # The S12SBDM is a single-wire background-debug interface on the BKGD pin, electrically the same
 # as the HCS08 BDC, so the physical layer is shared (glasgow.gateware.bdm). The command set above
@@ -15,6 +15,7 @@
 # behind a 16-bit CPU local map; the BDM program page register (BDMPPR) redirects hardware
 # accesses in the 0x8000..0xBFFF window to any 16 KB global page, which is how full flash is read.
 
+import time
 import struct
 import asyncio
 import argparse
@@ -54,6 +55,31 @@ DBGXAL_addr  = 0x002B # comparator match address bits 7:0
 
 # CPU/MMC registers in the local register space.
 PPAGE_addr   = 0x0015 # program page index register (MC9S12P128RMV1 §3.3.2.3; GDB's "page")
+
+# S12FTMRC flash module registers (local register space; MC9S12P128RMV1 §13.3). Program and erase
+# run through the memory-controller command interface at these registers, not by direct writes.
+FCLKDIV_addr = 0x0100 # clock divider: FDIVLD (0x80), FDIVLCK (0x40), FDIV[5:0]
+FCCOBIX_addr = 0x0102 # FCCOB parameter index (0..5)
+FSTAT_addr   = 0x0106 # CCIF (0x80), ACCERR (0x20), FPVIOL (0x10), MGBUSY (0x08), MGSTAT[1:0]
+DFPROT_addr  = 0x0109 # D-flash protection: DPOPEN (0x80, 1 = unprotected), DPS[3:0]
+FCCOBHI_addr = 0x010A # FCCOB high byte of the word at the current index (word-writable as 0x010A)
+
+FCLKDIV_FDIVLD = 0x80
+FSTAT_CCIF     = 0x80
+FSTAT_ACCERR   = 0x20
+FSTAT_FPVIOL   = 0x10
+FSTAT_MGSTAT   = 0x03
+DFPROT_DPOPEN  = 0x80
+
+# D-flash geometry (MC9S12P128): global 0x0_4400..0x0_53FF, 4 KB. Erased a 256-byte sector (four
+# 64-byte rows) at a time, programmed up to four words at a time, word-aligned; a word must be in
+# the erased state (0xFFFF) before it is programmed.
+DFLASH_GLOBAL_BASE = 0x4400
+DFLASH_SIZE        = 0x1000
+DFLASH_SECTOR      = 0x100
+DFLASH_PROG_WORDS  = 4
+FCMD_PROGRAM_DFLASH      = 0x11
+FCMD_ERASE_DFLASH_SECTOR = 0x12
 
 STOP_LENGTH = 2 # the CPU12 STOP instruction is the two-byte opcode 18 3E
 
@@ -470,6 +496,151 @@ class DebugS12Interface(GDBRemote):
         finally:
             await self.write_bd_byte(BDMPPR_addr, saved)
         return bytes(out)
+
+    # === D-Flash programming (S12FTMRC) ===
+    #
+    # The flash array is not written by direct memory writes: each program or erase is a
+    # memory-controller command. Load the FCCOB parameter words (an index register selects each),
+    # launch by writing 1 to CCIF, then poll CCIF for completion and read back the error flags. The
+    # command timebase is the flash clock, divided from the bus clock to about 1 MHz by FCLKDIV,
+    # which must be set once after each reset. A running target's firmware has already set it to
+    # match the live bus clock, so it is reused when present; after a reset straight into BDM it is
+    # unset and the bus clock must be supplied. D-flash is erased a 256-byte sector at a time and
+    # programmed up to four words at a time, word-aligned, each word erased (0xFFFF) beforehand.
+
+    @staticmethod
+    def _fdiv_for_bus_clock(bus_clock_mhz: float) -> int:
+        # RM Table 13-7: FDIV divides the bus clock to the ~1 MHz flash timebase. Row n covers up to
+        # (n + 1.6) MHz inclusive, so FDIV is the smallest n with (n + 1.6) >= the bus clock. Work
+        # in integer tenths of a MHz, so a boundary like 16.6 is not lost to float representation.
+        if bus_clock_mhz < 1.0:
+            raise S12Error("the bus clock must be at least 1 MHz to program or erase flash")
+        tenths = round(bus_clock_mhz * 10)
+        fdiv = max(0, (tenths - 17) // 10 + 1)
+        if fdiv > 0x3F:
+            raise S12Error("the bus clock is above 64.6 MHz, too high for the flash timebase")
+        return fdiv
+
+    async def flash_prepare(self, bus_clock_mhz: float | None = None):
+        """Ensure the flash clock divider is set, as program and erase timing depend on it.
+
+        The divider the target firmware already programmed matches the running bus clock and is
+        reused; after a reset into BDM the firmware has not run, so ``bus_clock_mhz`` is required.
+        """
+        fclkdiv = await self.read_byte(FCLKDIV_addr)
+        if fclkdiv & FCLKDIV_FDIVLD:
+            self._log(f"flash clock divider already set (FCLKDIV={fclkdiv:#04x})")
+            return
+        if bus_clock_mhz is None:
+            raise S12Error("the flash clock divider is unset: the target was reset into BDM and "
+                           "its firmware never ran. Pass the target bus clock with --bus-clock, "
+                           "or attach to a running target, whose firmware sets the divider")
+        fdiv = self._fdiv_for_bus_clock(bus_clock_mhz)
+        await self.write_byte(FCLKDIV_addr, fdiv)
+        fclkdiv = await self.read_byte(FCLKDIV_addr)
+        if not (fclkdiv & FCLKDIV_FDIVLD) or (fclkdiv & 0x3F) != fdiv:
+            raise S12Error(f"could not set the flash clock divider (FCLKDIV read back "
+                           f"{fclkdiv:#04x}); it may be locked (FDIVLCK)")
+        self._log(f"set flash clock divider FDIV={fdiv:#04x} for a {bus_clock_mhz:g} MHz bus")
+
+    async def dflash_writable(self) -> bool:
+        """Whether D-flash program/erase is unprotected (DPOPEN set in DFPROT)."""
+        return bool(await self.read_byte(DFPROT_addr) & DFPROT_DPOPEN)
+
+    async def _flash_wait_ready(self, timeout: float = 2.0) -> int:
+        """Poll FSTAT until the memory controller is idle (CCIF set); return the FSTAT value."""
+        deadline = time.monotonic() + timeout
+        while True:
+            stat = await self.read_byte(FSTAT_addr)
+            if stat & FSTAT_CCIF:
+                return stat
+            if time.monotonic() > deadline:
+                raise S12Error("the flash command did not complete (CCIF stayed clear); the clock "
+                               "divider may be wrong, or the target has no running bus clock")
+
+    async def _flash_command(self, params: list[int]):
+        """Run one memory-controller command; ``params`` are the FCCOB words from index 0 up."""
+        stat = await self._flash_wait_ready()
+        if stat & (FSTAT_ACCERR | FSTAT_FPVIOL):
+            await self.write_byte(FSTAT_addr, FSTAT_ACCERR | FSTAT_FPVIOL) # write 1 to clear
+        for index, word in enumerate(params):
+            await self.write_byte(FCCOBIX_addr, index)
+            await self.write(FCCOBHI_addr, bytes([(word >> 8) & 0xFF, word & 0xFF]))
+        await self.write_byte(FSTAT_addr, FSTAT_CCIF) # launch: writing 1 to CCIF clears it to 0
+        stat = await self._flash_wait_ready()
+        if stat & FSTAT_ACCERR:
+            raise S12Error("flash access error (ACCERR): a bad command, address or alignment, or "
+                           "the clock divider was never set")
+        if stat & FSTAT_FPVIOL:
+            raise S12Error("flash protection violation (FPVIOL): this D-flash area is protected "
+                           "(DPOPEN clear); protection cannot be lifted without a reset")
+        if stat & FSTAT_MGSTAT:
+            raise S12Error(f"flash verify failed (MGSTAT={stat & FSTAT_MGSTAT}): the cells did not "
+                           f"reach the target state -- erase before programming; a worn or failing "
+                           f"sector also shows here")
+
+    def _dflash_global(self, address: int) -> int:
+        """Map a D-flash address given as local (0x0400..0x13FF) or global (0x4400..0x53FF)."""
+        if DFLASH_GLOBAL_BASE <= address < DFLASH_GLOBAL_BASE + DFLASH_SIZE:
+            return address
+        if 0x0400 <= address < 0x1400:
+            return address + 0x4000
+        raise S12Error(f"{address:#x} is not in the D-flash (local 0x0400..0x13FF or global "
+                       f"0x4400..0x53FF)")
+
+    async def erase_dflash(self, address: int, length: int) -> int:
+        """Erase every 256-byte D-flash sector touching ``length`` bytes from ``address``.
+
+        Erase granularity is a whole sector, so a range not aligned to 256 bytes still clears the
+        surrounding sector(s). ``address`` is local or global. Returns the number of sectors erased.
+        """
+        if length < 1:
+            raise S12Error("the erase length must be at least one byte")
+        start = self._dflash_global(address)
+        last = self._dflash_global(address + length - 1)
+        sec_start = start & ~(DFLASH_SECTOR - 1)
+        sec_end = (last & ~(DFLASH_SECTOR - 1)) + DFLASH_SECTOR
+        for sector in range(sec_start, sec_end, DFLASH_SECTOR):
+            self._log(f"erase D-flash sector at global {sector:#07x}")
+            await self._flash_command([
+                (FCMD_ERASE_DFLASH_SECTOR << 8) | ((sector >> 16) & 0x03),
+                sector & 0xFFFF,
+            ])
+        return (sec_end - sec_start) // DFLASH_SECTOR
+
+    async def program_dflash(self, address: int, data: bytes):
+        """Program ``data`` into D-flash from ``address`` (local or global, word-aligned).
+
+        Each targeted word must already be erased. Programs up to four words per command and never
+        crosses an eight-byte phrase boundary, then reads the array back and confirms it took.
+        """
+        if not data:
+            return
+        start = self._dflash_global(address)
+        self._dflash_global(address + len(data) - 1) # the final byte must also be in D-flash
+        if start & 1:
+            raise S12Error(f"D-flash programming must start on a word boundary; "
+                           f"{address:#x} is odd")
+        buf = bytearray(data)
+        if len(buf) & 1:
+            buf.append(0xFF) # pad an odd tail: the low half stays erased, so it is left unchanged
+        offset = 0
+        while offset < len(buf):
+            global_addr = start + offset
+            phrase_room = 8 - (global_addr & 7) # bytes to the next eight-byte phrase boundary
+            words = min(DFLASH_PROG_WORDS, phrase_room // 2, (len(buf) - offset) // 2)
+            params = [(FCMD_PROGRAM_DFLASH << 8) | ((global_addr >> 16) & 0x03),
+                      global_addr & 0xFFFF]
+            for word in range(words):
+                params.append((buf[offset + 2 * word] << 8) | buf[offset + 2 * word + 1])
+            self._log(f"program {words} word(s) at global {global_addr:#07x}")
+            await self._flash_command(params)
+            offset += 2 * words
+        written = await self.read_global(start, len(data))
+        if written != data:
+            bad = next(i for i in range(len(data)) if written[i] != data[i])
+            raise S12Error(f"D-flash verify failed at global {start + bad:#07x}: wrote "
+                           f"{data[bad]:#04x}, read {written[bad]:#04x}")
 
     # === BDM status and activation ===
 
@@ -1189,8 +1360,11 @@ class DebugS12Applet(GlasgowAppletV2):
 
     This applet covers run control (halt, resume, single step), CPU register access, memory
     read/write (including full 256 KB global-map reads through the BDM program page register),
-    hardware breakpoints and execution trace through the S12S DBG module, and a GDB server. Flash
-    programming is not yet implemented.
+    hardware breakpoints and execution trace through the S12S DBG module, and a GDB server. It can
+    also erase and program the 4 KB D-flash (`erase-dflash`, `program-dflash`); P-flash programming
+    is not implemented. Program and erase need the flash clock divider set: a running target's
+    firmware has already set it, and the applet reuses it, but a target freshly reset into BDM needs
+    its bus clock given with `--bus-clock`.
 
     A STOP instruction stops the BDM clock, so a program that idles in STOP drops the debug link.
     Pass the global address of each such STOP with `--skip-stop`; the applet then halts on it and
@@ -1264,10 +1438,15 @@ class DebugS12Applet(GlasgowAppletV2):
                                "means waiting for the target to halt, which needs the ACK "
                                "handshake to tell a halt from no answer")
             # `operation` is a run argument, absent under `script` and `repl`.
-            if (operation := getattr(args, "operation", None)) in ("gdb", "trace"):
+            operation = getattr(args, "operation", None)
+            if operation in ("gdb", "trace"):
                 raise S12Error(f"--no-ack cannot be used with `{operation}`: it waits for the "
                                f"target to halt, which needs the ACK handshake to tell a halt "
                                f"from no answer")
+            if operation in ("program-dflash", "erase-dflash"):
+                raise S12Error(f"--no-ack cannot be used with `{operation}`: flash program and "
+                               f"erase poll the controller status over BDM, which needs the ACK "
+                               f"handshake for reliable reads")
         self.s12_iface.set_stop_sites(args.skip_stop)
         if args.reset_into_bdm:
             await self.s12_iface.reset_into_bdm()
@@ -1324,6 +1503,41 @@ class DebugS12Applet(GlasgowAppletV2):
         p_write.add_argument(
             "data", metavar="DATA", type=lambda value: bytes.fromhex(value),
             help="hexadecimal data to write")
+
+        def bus_clock(value):
+            if (mhz := float(value)) <= 0:
+                raise argparse.ArgumentTypeError(f"{value} is not a positive bus clock in MHz")
+            return mhz
+
+        p_erase_dflash = p_operation.add_parser(
+            "erase-dflash", help="erase D-flash sectors (256-byte granularity)")
+        p_erase_dflash.add_argument(
+            "address", metavar="ADDRESS", type=address,
+            help="a D-flash address (local 0x0400..0x13FF or global 0x4400..0x53FF)")
+        p_erase_dflash.add_argument(
+            "length", metavar="LENGTH", type=length, nargs="?", default=DFLASH_SECTOR,
+            help="bytes to cover, rounded up to whole sectors (default: one %(default)s-byte "
+                 "sector)")
+        p_erase_dflash.add_argument(
+            "--bus-clock", metavar="MHZ", type=bus_clock, default=None,
+            help="target bus clock in MHz, needed only after --reset-into-bdm (otherwise the "
+                 "firmware's divider is reused)")
+
+        p_program_dflash = p_operation.add_parser(
+            "program-dflash",
+            help="program D-flash from a file (word-aligned; erase sectors first)")
+        p_program_dflash.add_argument(
+            "address", metavar="ADDRESS", type=address,
+            help="a word-aligned D-flash start address (local or global)")
+        p_program_dflash.add_argument(
+            "-f", "--file", metavar="FILE", type=argparse.FileType("rb"), required=True,
+            help="file of raw bytes to program")
+        p_program_dflash.add_argument(
+            "--erase", default=False, action="store_true",
+            help="erase the covered sectors first (required unless they are already blank)")
+        p_program_dflash.add_argument(
+            "--bus-clock", metavar="MHZ", type=bus_clock, default=None,
+            help="target bus clock in MHz, needed only after --reset-into-bdm")
 
         p_gdb = p_operation.add_parser(
             "gdb", help="start a GDB remote protocol server (hardware breakpoints via the DBG "
@@ -1416,6 +1630,31 @@ class DebugS12Applet(GlasgowAppletV2):
             case "write":
                 await iface.write(args.address, args.data)
                 self.logger.info("wrote %d byte(s) at %#06x", len(args.data), args.address)
+
+            case "erase-dflash":
+                await iface.enable_bdm()
+                await iface.flash_prepare(args.bus_clock)
+                if not await iface.dflash_writable():
+                    raise S12Error("D-flash is protected (DPOPEN clear in DFPROT); it cannot be "
+                                   "erased until a reset loads an unprotected configuration")
+                sectors = await iface.erase_dflash(args.address, args.length)
+                self.logger.info("erased %d D-flash sector(s)", sectors)
+
+            case "program-dflash":
+                data = args.file.read()
+                if not data:
+                    raise S12Error("the file to program is empty")
+                await iface.enable_bdm()
+                await iface.flash_prepare(args.bus_clock)
+                if not await iface.dflash_writable():
+                    raise S12Error("D-flash is protected (DPOPEN clear in DFPROT); it cannot be "
+                                   "programmed until a reset loads an unprotected configuration")
+                if args.erase:
+                    sectors = await iface.erase_dflash(args.address, len(data))
+                    self.logger.info("erased %d D-flash sector(s)", sectors)
+                await iface.program_dflash(args.address, data)
+                self.logger.info("programmed and verified %d byte(s) at %#x",
+                                 len(data), iface._dflash_global(args.address))
 
             case "gdb":
                 # Halt first so the debugger attaches to a stopped target it can inspect.

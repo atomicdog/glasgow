@@ -9,7 +9,9 @@ from glasgow.protocol.gdb_remote import GDBRemoteError
 
 from . import (DebugS12Applet, DebugS12Interface, S12Error, _HW, _FW,
                BDMPPR_addr, _DELAY_HW, _DBG_COMPARATORS, TraceMode, BDMStatus,
-               decode_change_of_flow, decode_pure_pc, local_to_global)
+               decode_change_of_flow, decode_pure_pc, local_to_global,
+               DFLASH_SIZE, DFLASH_SECTOR, DFLASH_GLOBAL_BASE, FCCOBHI_addr,
+               FSTAT_CCIF, FSTAT_MGSTAT, FCMD_PROGRAM_DFLASH, FCMD_ERASE_DFLASH_SECTOR)
 
 
 class _StubPipe:
@@ -741,6 +743,16 @@ class S12NoAckSetupTestCase(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(S12Error, f"`{operation}`"):
                     await self._applet().setup(args)
 
+    async def test_refused_with_flash_operations(self):
+        # Flash program/erase poll the controller status over BDM; without the handshake a missed
+        # read is all ones, which cannot be told from a genuine status.
+        for operation in ("program-dflash", "erase-dflash"):
+            with self.subTest(operation=operation):
+                args = argparse.Namespace(no_ack=True, skip_stop=[], reset_into_bdm=False,
+                                          operation=operation)
+                with self.assertRaisesRegex(S12Error, f"`{operation}`"):
+                    await self._applet().setup(args)
+
     async def test_allowed_elsewhere(self):
         calls = []
         class Iface:
@@ -753,6 +765,268 @@ class S12NoAckSetupTestCase(unittest.IsolatedAsyncioTestCase):
         args = argparse.Namespace(no_ack=True, skip_stop=[], reset_into_bdm=False)
         await applet.setup(args)
         self.assertEqual(calls, [("stop_sites", []), "sync", "ack_disable"])
+
+
+class _FlashModel:
+    """A small S12FTMRC model wired into an interface in place of its register and global-read
+    primitives: a 4 KB D-flash array plus the FCCOB command engine, so the program/erase logic can
+    be driven without a device. Programming only clears bits (as flash does), so writing a word that
+    is not erased leaves it wrong and trips the model's program-verify, exactly as the part would.
+    """
+
+    def __init__(self, iface, *, fdivld=True, dpopen=True):
+        self.array = bytearray(b"\xFF" * DFLASH_SIZE) # global 0x4400..0x53FF
+        self.fclkdiv = 0x80 if fdivld else 0x00
+        self.dfprot = 0x80 if dpopen else 0x00
+        self.fstat = FSTAT_CCIF
+        self.index = 0
+        self.ccob = [0] * 6
+        self.commands = [] # (command, global address, index at launch)
+        iface.read_byte = self._read_byte
+        iface.write_byte = self._write_byte
+        iface.write = self._write
+        iface.read_global = self._read_global
+
+    async def _read_byte(self, address):
+        match address:
+            case 0x0100: return self.fclkdiv
+            case 0x0106: return self.fstat
+            case 0x0109: return self.dfprot
+            case _: raise AssertionError(f"unexpected flash read_byte {address:#06x}")
+
+    async def _write_byte(self, address, value):
+        match address:
+            case 0x0100:
+                if not (self.fclkdiv & 0x80): # writable once, until the next reset
+                    self.fclkdiv = 0x80 | (value & 0x3F)
+            case 0x0102:
+                self.index = value & 0x07
+            case 0x0106:
+                if value & 0x30: # write 1 to clear ACCERR/FPVIOL
+                    self.fstat &= ~(value & 0x30) & 0xFF
+                if value & FSTAT_CCIF: # launch
+                    self._execute()
+            case _: raise AssertionError(f"unexpected flash write_byte {address:#06x}")
+
+    async def _write(self, address, data):
+        assert address == FCCOBHI_addr and len(data) == 2, f"unexpected flash write {address:#06x}"
+        self.ccob[self.index] = (data[0] << 8) | data[1]
+
+    async def _read_global(self, global_address, length):
+        base = global_address - DFLASH_GLOBAL_BASE
+        assert 0 <= base and base + length <= DFLASH_SIZE
+        return bytes(self.array[base:base + length])
+
+    def _execute(self):
+        command = (self.ccob[0] >> 8) & 0xFF
+        global_addr = ((self.ccob[0] & 0x03) << 16) | self.ccob[1]
+        self.commands.append((command, global_addr, self.index))
+        base = global_addr - DFLASH_GLOBAL_BASE
+        if command == FCMD_ERASE_DFLASH_SECTOR:
+            sector = base & ~(DFLASH_SECTOR - 1)
+            self.array[sector:sector + DFLASH_SECTOR] = b"\xFF" * DFLASH_SECTOR
+        elif command == FCMD_PROGRAM_DFLASH:
+            failed = False
+            for word in range(self.index - 1): # indices 0,1 are command/address; 2.. are data
+                for half, shift in ((2 * word, 8), (2 * word + 1, 0)):
+                    new = (self.ccob[2 + word] >> shift) & 0xFF
+                    before = self.array[base + half]
+                    self.array[base + half] = before & new # flash can only clear bits
+                    if before & new != new: # a 1 was requested where the cell is already 0
+                        failed = True
+            if failed:
+                self.fstat = FSTAT_CCIF | FSTAT_MGSTAT # program-verify failure
+                return
+        else:
+            raise AssertionError(f"unexpected flash command {command:#04x}")
+        self.fstat = FSTAT_CCIF
+
+
+class S12FlashClockTestCase(unittest.TestCase):
+    def test_fdiv_for_bus_clock_matches_table(self):
+        fdiv = DebugS12Interface._fdiv_for_bus_clock
+        # RM Table 13-7 boundaries: row n covers (n+0.6, n+1.6] MHz (row 0 down to 1.0).
+        self.assertEqual(fdiv(1.0), 0x00)
+        self.assertEqual(fdiv(1.6), 0x00)
+        self.assertEqual(fdiv(2.6), 0x01)
+        self.assertEqual(fdiv(8.0), 0x07)
+        self.assertEqual(fdiv(16.6), 0x0F)
+        self.assertEqual(fdiv(16.7), 0x10)
+        for bad in (0.5, 65.0):
+            with self.assertRaises(S12Error):
+                fdiv(bad)
+
+
+class S12FlashPrepareTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_reuses_the_firmwares_divider(self):
+        iface = _make_iface([])
+        model = _FlashModel(iface, fdivld=True)
+        model.fclkdiv = 0x87 # firmware set it for an 8 MHz bus
+        await iface.flash_prepare(bus_clock_mhz=None) # no clock needed when already set
+        self.assertEqual(model.fclkdiv, 0x87) # untouched
+
+    async def test_sets_the_divider_after_reset(self):
+        iface = _make_iface([])
+        model = _FlashModel(iface, fdivld=False)
+        await iface.flash_prepare(bus_clock_mhz=16.0)
+        self.assertEqual(model.fclkdiv & 0x80, 0x80) # FDIVLD now set
+        self.assertEqual(model.fclkdiv & 0x3F, 0x0F) # FDIV for 16 MHz
+
+    async def test_requires_a_bus_clock_after_reset(self):
+        iface = _make_iface([])
+        _FlashModel(iface, fdivld=False)
+        with self.assertRaisesRegex(S12Error, "--bus-clock"):
+            await iface.flash_prepare(bus_clock_mhz=None)
+
+    async def test_dflash_writable_reads_dpopen(self):
+        iface = _make_iface([])
+        model = _FlashModel(iface, dpopen=True)
+        self.assertTrue(await iface.dflash_writable())
+        model.dfprot = 0x00
+        self.assertFalse(await iface.dflash_writable())
+
+
+class S12FlashProgramTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_program_and_verify_roundtrip(self):
+        iface = _make_iface([])
+        model = _FlashModel(iface)
+        data = bytes(range(8))
+        await iface.program_dflash(0x0400, data) # local 0x0400 == global 0x4400
+        self.assertEqual(model.array[:8], data)
+        # One command, FCMD 0x11 at global 0x4400, four words loaded (index 5 at launch).
+        self.assertEqual(model.commands, [(FCMD_PROGRAM_DFLASH, 0x4400, 5)])
+
+    async def test_program_accepts_a_global_address(self):
+        iface = _make_iface([])
+        model = _FlashModel(iface)
+        await iface.program_dflash(0x4402, b"\xAA\xBB")
+        self.assertEqual(model.array[2:4], b"\xAA\xBB")
+        self.assertEqual(model.commands[0][:2], (FCMD_PROGRAM_DFLASH, 0x4402))
+
+    async def test_program_pads_an_odd_tail(self):
+        iface = _make_iface([])
+        model = _FlashModel(iface)
+        await iface.program_dflash(0x0400, b"\x11\x22\x33")
+        self.assertEqual(model.array[:4], b"\x11\x22\x33\xFF") # low half left erased
+        self.assertEqual(model.commands, [(FCMD_PROGRAM_DFLASH, 0x4400, 3)]) # two words
+
+    async def test_program_chunks_by_phrase_and_four_words(self):
+        iface = _make_iface([])
+        model = _FlashModel(iface)
+        await iface.program_dflash(0x4402, bytes(range(20))) # starts mid-phrase
+        # 0x4402: 3 words to the phrase end; 0x4408: a full 4-word phrase; 0x4410: 3 words left.
+        self.assertEqual([(a, ix) for _c, a, ix in model.commands],
+                         [(0x4402, 4), (0x4408, 5), (0x4410, 4)])
+        self.assertEqual(model.array[2:22], bytes(range(20)))
+
+    async def test_program_without_erase_fails_verify(self):
+        iface = _make_iface([])
+        model = _FlashModel(iface)
+        model.array[0] = 0x00 # a cell that is not erased
+        with self.assertRaises(S12Error):
+            await iface.program_dflash(0x0400, b"\x55\x66")
+
+    async def test_program_rejects_an_odd_address(self):
+        iface = _make_iface([])
+        _FlashModel(iface)
+        with self.assertRaisesRegex(S12Error, "word boundary"):
+            await iface.program_dflash(0x0401, b"\x00\x00")
+
+    async def test_program_rejects_a_non_dflash_address(self):
+        iface = _make_iface([])
+        _FlashModel(iface)
+        with self.assertRaisesRegex(S12Error, "D-flash"):
+            await iface.program_dflash(0x2000, b"\x00\x00") # RAM, not D-flash
+        with self.assertRaisesRegex(S12Error, "D-flash"):
+            await iface.program_dflash(0x13FE, b"\x00\x00\x00\x00") # runs off the end
+
+
+class S12FlashEraseTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_erase_whole_dflash(self):
+        iface = _make_iface([])
+        model = _FlashModel(iface)
+        model.array[:] = bytes(range(256)) * (DFLASH_SIZE // 256)
+        sectors = await iface.erase_dflash(0x0400, DFLASH_SIZE)
+        self.assertEqual(sectors, DFLASH_SIZE // DFLASH_SECTOR) # 16 sectors
+        self.assertEqual(model.array, b"\xFF" * DFLASH_SIZE)
+        self.assertTrue(all(c == FCMD_ERASE_DFLASH_SECTOR for c, _a, _ix in model.commands))
+        self.assertEqual([a for _c, a, _ix in model.commands],
+                         list(range(0x4400, 0x5400, DFLASH_SECTOR)))
+
+    async def test_erase_rounds_up_to_whole_sectors(self):
+        iface = _make_iface([])
+        model = _FlashModel(iface)
+        # A single byte in the second sector still erases that whole 256-byte sector.
+        sectors = await iface.erase_dflash(0x4550, 1)
+        self.assertEqual(sectors, 1)
+        self.assertEqual(model.commands, [(FCMD_ERASE_DFLASH_SECTOR, 0x4500, 1)])
+
+    async def test_erase_spans_sector_boundaries(self):
+        iface = _make_iface([])
+        model = _FlashModel(iface)
+        # From the tail of sector 0 through into sector 2: three sectors erased.
+        await iface.erase_dflash(0x44FE, 0x104)
+        self.assertEqual([a for _c, a, _ix in model.commands], [0x4400, 0x4500, 0x4600])
+
+    async def test_erase_rejects_a_non_dflash_address(self):
+        iface = _make_iface([])
+        _FlashModel(iface)
+        with self.assertRaisesRegex(S12Error, "D-flash"):
+            await iface.erase_dflash(0x2800, 0x100) # RAM
+
+
+class S12FlashOperationTestCase(unittest.IsolatedAsyncioTestCase):
+    # The program-dflash run operation: halt, set the clock, refuse a protected array, optionally
+    # erase, then program and verify.
+    class _Iface:
+        def __init__(self, *, writable=True):
+            self.writable = writable
+            self.calls = []
+
+        async def enable_bdm(self): self.calls.append("halt")
+        async def flash_prepare(self, bus_clock): self.calls.append(("prepare", bus_clock))
+        async def dflash_writable(self): return self.writable
+
+        async def erase_dflash(self, address, length):
+            self.calls.append(("erase", address, length)); return length // DFLASH_SECTOR
+
+        async def program_dflash(self, address, data):
+            self.calls.append(("program", address, bytes(data)))
+
+        def _dflash_global(self, address):
+            return address + 0x4000 if address < 0x1400 else address
+
+    def _applet(self, iface):
+        applet = object.__new__(DebugS12Applet)
+        applet.s12_iface = iface
+        applet.logger = py_logging.getLogger("test.s12.op")
+        return applet
+
+    async def test_program_dflash_erases_then_programs(self):
+        import io
+        iface = self._Iface()
+        args = argparse.Namespace(operation="program-dflash", address=0x0400,
+                                  file=io.BytesIO(bytes(256)), erase=True, bus_clock=8.0)
+        await self._applet(iface).run(args)
+        self.assertEqual(iface.calls, [
+            "halt", ("prepare", 8.0), ("erase", 0x0400, 256), ("program", 0x0400, bytes(256))])
+
+    async def test_program_dflash_refuses_a_protected_array(self):
+        import io
+        iface = self._Iface(writable=False)
+        args = argparse.Namespace(operation="program-dflash", address=0x0400,
+                                  file=io.BytesIO(b"\x00\x00"), erase=False, bus_clock=None)
+        with self.assertRaisesRegex(S12Error, "protected"):
+            await self._applet(iface).run(args)
+        self.assertNotIn(("program", 0x0400, b"\x00\x00"), iface.calls)
+
+    async def test_erase_dflash_operation(self):
+        iface = self._Iface()
+        args = argparse.Namespace(operation="erase-dflash", address=0x0400, length=0x200,
+                                  bus_clock=None)
+        await self._applet(iface).run(args)
+        self.assertEqual(iface.calls,
+                         ["halt", ("prepare", None), ("erase", 0x0400, 0x200)])
 
 
 class S12RunUntilHaltTestCase(unittest.IsolatedAsyncioTestCase):
